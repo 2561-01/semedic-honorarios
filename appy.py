@@ -89,7 +89,7 @@ def solo_fecha(valor):
     if " " in s:
         s = s.split(" ")[0]
     try:
-        dt = pd.to_datetime(s, errors="coerce")
+        dt = pd.to_datetime(s, errors="coerce", dayfirst=True)
         if pd.notna(dt):
             return dt.strftime("%Y-%m-%d")
     except:
@@ -99,6 +99,11 @@ def solo_fecha(valor):
 def mes_anio_de_fecha(valor_fecha, valor_mes_anio=""):
     if valor_mes_anio and str(valor_mes_anio).strip() != "" and str(valor_mes_anio).strip().lower() not in ["nan", "none"]:
         vm = str(valor_mes_anio).strip()
+        if "-" in vm:
+            partes = vm.split("-")
+            if len(partes) == 2 and partes[1].strip().isdigit():
+                nombre_mes = partes[0].strip().title()
+                return f"{nombre_mes}-{partes[1].strip()}"
         if "-" in vm and len(vm) == 7 and vm[:4].isdigit():
             try:
                 anio = int(vm[:4]); mes = int(vm[5:7])
@@ -120,7 +125,7 @@ def mes_anio_de_fecha(valor_fecha, valor_mes_anio=""):
 def ordenar_mes_anio(m):
     try:
         nombre, anio = str(m).split("-")
-        return (int(anio), MESES_INV.get(nombre, 0))
+        return (int(anio), MESES_INV.get(nombre.strip().title(), 0))
     except:
         return (0, 0)
 
@@ -128,6 +133,38 @@ def cargar_honorarios():
     df = pd.read_sql("SELECT rowid as id, * FROM honorarios", conn)
     df = df.loc[:, ~df.columns.duplicated()]
     return df
+
+def limpiar_estado(valor):
+    if pd.isna(valor) or str(valor).strip() == "" or str(valor).strip().lower() in ["nan", "none", "nat"]:
+        return "Pendiente"
+    v = str(valor).strip()
+    vu = v.upper().replace("Á","A").replace("É","E").replace("Í","I").replace("Ó","O").replace("Ú","U").strip()
+    mapa = {
+        "PAGADO": "Pagado",
+        "PAGADA": "Pagado",
+        "LIQUIDADO": "Liquidado",
+        "LIQUIDADA": "Liquidado",
+        "ENTREGADO": "Entregado",
+        "ENTREGADA": "Entregado",
+        "DOCUMENTAL ENTREGADO": "Entregado",
+        "AUDITADO DOCUMENTAL": "Auditado Documental",
+        "AUDITADO MEDICO": "Auditado Médico",
+        "DESPACHADO": "Despachado",
+        "DESPACHADA": "Despachado",
+        "RECIBIDO ISSPOL": "Recibido ISSPOL",
+        "EN TRAMITE": "En Trámite",
+        "OBSERVADO": "Observado",
+        "OBSERVADA": "Observado",
+        "RECHAZADO": "Rechazado",
+        "RECHAZADA": "Rechazado",
+        "PENDIENTE": "Pendiente",
+        "APROBADO": "Aprobado",
+        "APROBADA": "Aprobado",
+        "DOCUMENTAL": "Auditado Documental",
+    }
+    if vu in mapa:
+        return mapa[vu]
+    return v.strip().title()
 
 def arreglar_df(df):
     if len(df) == 0:
@@ -147,7 +184,6 @@ def arreglar_df(df):
     if "estado_tramite" not in df.columns:
         df["estado_tramite"] = df["estado"].apply(limpiar_estado) if "estado" in df.columns else "Pendiente"
     df["estado_tramite"] = df["estado_tramite"].apply(limpiar_estado)
-    # Si estado_tramite esta vacio pero estado tiene valor, usar estado
     if "estado" in df.columns:
         mask_vacio = df["estado_tramite"].isin(["", "Pendiente", "nan"])
         df.loc[mask_vacio, "estado_tramite"] = df.loc[mask_vacio, "estado"].apply(limpiar_estado)
@@ -190,49 +226,14 @@ def crear_excel_bien(dfs_dict):
     buffer.seek(0)
     return buffer
 
-def limpiar_estado(valor):
-    if pd.isna(valor) or str(valor).strip() == "" or str(valor).strip().lower() in ["nan", "none", "nat"]:
-        return "Pendiente"
-    v = str(valor).strip()
-    # Quitar tildes para comparar, pero devolver bonito
-    vu = v.upper().replace("Á","A").replace("É","E").replace("Í","I").replace("Ó","O").replace("Ú","U").strip()
-    mapa = {
-        "PAGADO": "Pagado",
-        "PAGADA": "Pagado",
-        "LIQUIDADO": "Liquidado",
-        "LIQUIDADA": "Liquidado",
-        "ENTREGADO": "Entregado",
-        "ENTREGADA": "Entregado",
-        "AUDITADO DOCUMENTAL": "Auditado Documental",
-        "AUDITADO MEDICO": "Auditado Médico",
-        "AUDITADO MEDICA": "Auditado Médico",
-        "DESPACHADO": "Despachado",
-        "DESPACHADA": "Despachado",
-        "RECIBIDO ISSPOL": "Recibido ISSPOL",
-        "EN TRAMITE": "En Trámite",
-        "OBSERVADO": "Observado",
-        "OBSERVADA": "Observado",
-        "RECHAZADO": "Rechazado",
-        "RECHAZADA": "Rechazado",
-        "PENDIENTE": "Pendiente",
-    }
-    if vu in mapa:
-        return mapa[vu]
-    # Si no esta en el mapa, devolver en formato Titulo para que no queden duplicados por mayusculas
-    return v.strip().title()
-
 def buscar_col(cols, posibles):
-    # Normalizar: quitar tildes y espacios dobles
     def norm(s):
         return str(s).strip().upper().replace("Á","A").replace("É","E").replace("Í","I").replace("Ó","O").replace("Ú","U")
     cols_norm = {norm(c): c for c in cols}
-    # 1. Coincidencia exacta primero
     for p in posibles:
         pn = norm(p)
         if pn in cols_norm:
             return cols_norm[pn]
-    # 2. Coincidencia por contenido - preferir la columna mas larga / mas especifica
-    # Esto evita que "ESTADO" agarre "ESTADO DE PAGO" cuando buscamos "ESTADO DE PAGO TRAMITE"
     mejor = None
     mejor_len = -1
     for p in posibles:
@@ -249,7 +250,13 @@ def leer_excel_auto(archivo):
         df = pd.read_csv(archivo)
     else:
         xls = pd.ExcelFile(archivo)
-        hoja = "FORMATO FINAL  " if "FORMATO FINAL  " in xls.sheet_names else xls.sheet_names[0]
+        # SOLO FORMATO FINAL
+        if "FORMATO FINAL  " in xls.sheet_names:
+            hoja = "FORMATO FINAL  "
+        elif "FORMATO FINAL" in xls.sheet_names:
+            hoja = "FORMATO FINAL"
+        else:
+            hoja = xls.sheet_names[0]
         df = pd.read_excel(archivo, sheet_name=hoja)
     df.columns = [str(c).strip() for c in df.columns]
     return df
@@ -424,7 +431,7 @@ with tab2:
         st.markdown('<div class="box-verde">', unsafe_allow_html=True)
         col_n1, col_n2, col_btn = st.columns([1, 1, 1])
         with col_n1:
-            nuevo_estado_tramite = st.selectbox("🔵 Nuevo Estado TRÁMITE ⬇️", ["No cambiar trámite", "Pagado", "Liquidado", "Despachado", "Auditado Documental", "Auditado Médico", "Recibido ISSPOL", "En Trámite", "Observado", "Pendiente", "Rechazado", "Entregado"], key="nuevo_tramite_facil")
+            nuevo_estado_tramite = st.selectbox("🔵 Nuevo Estado TRÁMITE ⬇️", ["No cambiar trámite", "Pagado", "Liquidado", "Despachado", "Auditado Documental", "Auditado Médico", "Recibido ISSPOL", "En Trámite", "Observado", "Pendiente", "Rechazado", "Entregado", "Aprobado"], key="nuevo_tramite_facil")
         with col_n2:
             nuevo_estado_pago = st.selectbox("🟢 Nuevo Estado PAGO AL MÉDICO ⬇️", ["No cambiar pago", "Pagado", "Pendiente"], key="nuevo_pago_facil")
         with col_btn:
@@ -549,13 +556,15 @@ with tab3:
                     st.rerun()
 
 with tab4:
-    st.write("### 📂 Importar Archivos")
+    st.write("### 📂 Importar Archivos - SOLO FORMATO FINAL")
     df_existente = arreglar_df(cargar_honorarios())
     st.write(f"Ya tienes: **{len(df_existente)}** registros")
-    archivo = st.file_uploader("Sube tu archivo Excel", type=["xlsx", "xls", "csv"], key="import1_new")
+    archivo = st.file_uploader("Sube tu archivo Excel (solo se leerá FORMATO FINAL)", type=["xlsx", "xls", "csv"], key="import1_new")
     if archivo is not None:
         try:
             df_imp = leer_excel_auto(archivo)
+            st.write(f"Filas leídas de FORMATO FINAL: **{len(df_imp)}**")
+            st.write("Columnas que encontró:", list(df_imp.columns))
             cols = list(df_imp.columns)
             c_paciente = buscar_col(cols, ["NOMBRES DEL PACIENTE", "PACIENTE"])
             c_medico = buscar_col(cols, ["NOMBRE DEL MEDICO", "MEDICO", "DOCTOR"])
@@ -563,31 +572,24 @@ with tab4:
             c_valor = buscar_col(cols, ["VALOR DE CODIGO", "VALOR"])
             c_tramite = buscar_col(cols, ["N TRAMITE", "TRAMITE", "NUMERO TRAMITE"])
             c_desc = buscar_col(cols, ["DESCRIPCION"])
-            # IMPORTANTE: buscar primero la columna larga ESTADO DE PAGO TRAMITE
             c_estado = buscar_col(cols, ["ESTADO DE PAGO TRAMITE", "ESTADO DEL TRAMITE", "ESTADO TRAMITE", "ESTADO", "SITUACION"])
             c_fecha = buscar_col(cols, ["FECHA", "FECHA DE ATENCION", "FECHA ATENCION"])
             c_mes = buscar_col(cols, ["MES", "MES ANIO", "MES-AÑO"])
+            st.write(f"Paciente={c_paciente} | Medico={c_medico} | Codigo={c_codigo} | Valor={c_valor} | Tramite={c_tramite} | Estado={c_estado}")
+            if not c_paciente:
+                st.error("No encontré la columna de PACIENTE.")
+                st.stop()
             df2 = pd.DataFrame()
-            df2["paciente"] = df_imp[c_paciente].astype(str) if c_paciente else ""
-            df2["medico"] = df_imp[c_medico].astype(str) if c_medico else "SIN ASIGNAR"
-            df2["tramite"] = df_imp[c_tramite].astype(str) if c_tramite else ""
-            df2["codigo"] = df_imp[c_codigo].astype(str) if c_codigo else ""
-            df2["descripcion"] = df_imp[c_desc].astype(str) if c_desc else ""
+            df2["paciente"] = df_imp[c_paciente].astype(str).str.strip()
+            df2["medico"] = df_imp[c_medico].astype(str).str.strip() if c_medico else "SIN ASIGNAR"
+            df2["tramite"] = df_imp[c_tramite].astype(str).str.strip() if c_tramite else ""
+            df2["codigo"] = df_imp[c_codigo].astype(str).str.strip() if c_codigo else ""
+            df2["descripcion"] = df_imp[c_desc].astype(str).str.strip() if c_desc else ""
             df2["valor"] = pd.to_numeric(df_imp[c_valor], errors="coerce").fillna(0) if c_valor else 0
-            if c_fecha:
-                df2["fecha"] = df_imp[c_fecha].apply(solo_fecha)
-            else:
-                df2["fecha"] = ""
-            if c_mes:
-                df2["mes_anio"] = df_imp[c_mes].astype(str)
-            else:
-                df2["mes_anio"] = df2["fecha"].apply(lambda f: mes_anio_de_fecha(f, ""))
+            df2["fecha"] = df_imp[c_fecha].apply(solo_fecha) if c_fecha else ""
+            df2["mes_anio"] = df_imp[c_mes].astype(str) if c_mes else ""
             df2["mes_anio"] = df2.apply(lambda r: mes_anio_de_fecha(r["fecha"], r["mes_anio"]), axis=1)
-            df2["seguro"] = ""
-            df2 = df2[df2["paciente"].str.strip() != ""]
-            df2 = df2[~df2["paciente"].str.contains("Suma|Total|Etiquetas", na=False)]
-            df2["medico"] = df2["medico"].fillna("").str.strip()
-            df2.loc[df2["medico"] == "", "medico"] = "SIN ASIGNAR"
+            df2["seguro"] = df_imp[buscar_col(cols, ["SEGURO"])].astype(str).str.strip() if buscar_col(cols, ["SEGURO"]) else ""
             df2["estado_tramite"] = df_imp[c_estado].apply(limpiar_estado) if c_estado else "Pendiente"
             df2["estado"] = df2["estado_tramite"]
             df2["estado_pago"] = "Pendiente"
@@ -596,30 +598,22 @@ with tab4:
             df2["valor_60"] = (df2["valor"] * 0.60).round(2)
             df2["valor_pagado"] = 0
             df2["es_paquete"] = 0
-            nuevos = 0
-            actualizados = 0
-            existentes = {}
-            if len(df_existente) > 0:
-                for _, r in df_existente.iterrows():
-                    clave = (str(r["paciente"]).strip(), str(r["tramite"]).strip(), str(r["codigo"]).strip())
-                    existentes[clave] = r["id"]
-            for _, row in df2.iterrows():
-                clave = (str(row["paciente"]).strip(), str(row["tramite"]).strip(), str(row["codigo"]).strip())
-                if clave in existentes:
-                    conn.execute("UPDATE honorarios SET estado_tramite=?, estado=?, fecha=?, mes_anio=? WHERE rowid=?", (row["estado_tramite"], row["estado_tramite"], str(row["fecha"]), str(row["mes_anio"]), int(existentes[clave])))
-                    actualizados += 1
-                else:
-                    conn.execute("INSERT INTO honorarios (paciente, medico, fecha, codigo, descripcion, valor, seguro, tramite, mes_anio, valor_40, valor_50, valor_60, estado, estado_tramite, estado_pago, valor_pagado, es_paquete) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (str(row["paciente"]), str(row["medico"]), str(row["fecha"]), str(row["codigo"]), str(row["descripcion"]), float(row["valor"]), str(row["seguro"]), str(row["tramite"]), str(row["mes_anio"]), float(row["valor_40"]), float(row["valor_50"]), float(row["valor_60"]), str(row["estado_tramite"]), str(row["estado_tramite"]), "Pendiente", 0, 0))
-                    nuevos += 1
+            df2 = df2[~df2["paciente"].str.lower().isin(["", "nan", "none", "nat"])]
+            df2 = df2[~df2["paciente"].str.contains("Suma|Total|Etiquetas", na=False)]
+            df2.loc[df2["medico"].isin(["", "nan", "None"]), "medico"] = "SIN ASIGNAR"
+            st.write(f"Filas buenas para guardar: **{len(df2)}**")
+            df2_to_save = df2[["paciente","medico","fecha","codigo","descripcion","valor","seguro","tramite","mes_anio","valor_40","valor_50","valor_60","estado","estado_tramite","estado_pago","valor_pagado","es_paquete"]]
+            df2_to_save.to_sql("honorarios", conn, if_exists="append", index=False)
             conn.commit()
-            st.success(f"✅ ¡Listo! Nuevos: {nuevos} | Actualizados: {actualizados}")
+            st.success(f"✅ ¡Listo! Se guardaron {len(df2_to_save)} registros")
             st.balloons()
+            st.rerun()
         except Exception as e:
             st.error(f"Error: {e}")
 
 with tab5:
-    st.write("### 🔄 Actualizar Estados por Excel")
-    archivo2 = st.file_uploader("Sube el Excel con los estados", type=["xlsx", "xls", "csv"], key="import_estados_new")
+    st.write("### 🔄 Actualizar Estados por Excel - SOLO FORMATO FINAL")
+    archivo2 = st.file_uploader("Sube el Excel con los estados (solo FORMATO FINAL)", type=["xlsx", "xls", "csv"], key="import_estados_new")
     if archivo2 is not None:
         try:
             df_imp = leer_excel_auto(archivo2)
@@ -640,10 +634,11 @@ with tab5:
                     tram = str(row[c_tramite2]).strip()
                     pac = str(row[c_paciente2]).strip() if c_paciente2 else ""
                     cod = str(row[c_codigo2]).strip() if c_codigo2 else ""
+                    if pac.lower() in ["nan", "none", "", "nat"]:
+                        continue
                     estado_nuevo = limpiar_estado(row[c_estado2])
                     actualizado_esta_fila = False
-                    # CORREGIDO: actualizar TODOS los cargos de ese tramite, no solo 1
-                    if pac and tram and cod and pac.lower() not in ["nan", "none", ""]:
+                    if pac and tram and cod and tram.lower() != "nan":
                         cur = conn.execute("UPDATE honorarios SET estado_tramite=?, estado=? WHERE paciente=? AND tramite=? AND codigo=?", (estado_nuevo, estado_nuevo, pac, tram, cod))
                         if cur.rowcount > 0:
                             actualizados += cur.rowcount
@@ -661,7 +656,7 @@ with tab5:
                     if not actualizado_esta_fila:
                         no_encontrados += 1
                 conn.commit()
-                st.success(f"✅ ¡Actualizado! Cargos actualizados: {actualizados} | Filas del Excel no encontradas: {no_encontrados}")
+                st.success(f"✅ ¡Actualizado! Cargos actualizados: {actualizados} | Filas no encontradas: {no_encontrados}")
                 st.balloons()
         except Exception as e:
             st.error(f"Error: {e}")
@@ -669,8 +664,12 @@ with tab5:
 with tab6:
     st.write("### ⚙️ Gestión")
     st.write(f"Total registros: {len(df_all_hon)} | Médicos: {len(df_med)}")
+    if st.button("🗑️ Borrar TODOS los honorarios y empezar de cero (solo si quieres re-importar limpio)", use_container_width=True):
+        conn.execute("DELETE FROM honorarios")
+        conn.commit()
+        st.success("Borrado. Ahora vuelve a Importar Archivos.")
+        st.rerun()
 
-# --- NUEVA PESTAÑA: VERIFICACIÓN - DESDE HASTA QUÉ FECHA / MES TIENES CARGADO ---
 with tab7:
     st.write("### ✅ Verificación - ¿Desde cuándo hasta cuándo tienes trámites cargados?")
     if len(df_all_hon) == 0:
