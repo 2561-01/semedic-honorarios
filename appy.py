@@ -175,7 +175,7 @@ def arreglar_df(df):
     if "valor" not in df.columns:
         df["valor"] = 0
     df["valor"] = pd.to_numeric(df["valor"], errors="coerce").fillna(0)
-    if "valor_60" not in df.columns or df["valor_60"].isna().all():
+    if "valor_60" not in df.columns:
         df["valor_60"] = (df["valor"] * 0.60).round(2)
     df["valor_60"] = pd.to_numeric(df["valor_60"], errors="coerce").fillna(0)
     if "estado_pago" not in df.columns:
@@ -250,7 +250,6 @@ def leer_excel_auto(archivo):
         df = pd.read_csv(archivo)
     else:
         xls = pd.ExcelFile(archivo)
-        # SOLO FORMATO FINAL
         if "FORMATO FINAL  " in xls.sheet_names:
             hoja = "FORMATO FINAL  "
         elif "FORMATO FINAL" in xls.sheet_names:
@@ -471,10 +470,30 @@ with tab2:
                 conn.commit()
                 st.success(f"Se volvieron {len(df)} a Pendiente")
                 st.rerun()
+        # === DESCARGA 2 PESTAÑAS CON NOMBRE DEL MEDICO ===
         df_desc = df_para_mostrar[cols_edit].copy()
         df_desc = df_desc.drop(columns=["seleccionar"], errors="ignore")
-        buf_hon = crear_excel_bien({"Honorarios": df_desc})
-        st.download_button("📥 Descargar este listado en Excel", data=buf_hon, file_name="Honorarios.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        df_general = df.groupby(["medico", "Mes - Año", "tramite", "estado_tramite"]).agg(
+            Cargos=("id", "count"),
+            Total_Valor=("valor", "sum"),
+            Total_60=("valor_60", "sum"),
+            Pagado_60=("valor_60", lambda x: x[df.loc[x.index, "estado_pago"] == "Pagado"].sum()),
+            Pendiente_60=("valor_60", lambda x: x[df.loc[x.index, "estado_pago"] == "Pendiente"].sum())
+        ).reset_index().rename(columns={
+            "medico": "Nombre de Medico",
+            "tramite": "N° Tramite",
+            "estado_tramite": "Estado Tramite",
+            "Cargos": "N° Cargos",
+            "Total_Valor": "Total Valor",
+            "Total_60": "Total 60%",
+            "Pagado_60": "Pagado al Medico 60%",
+            "Pendiente_60": "Pendiente al Medico 60%"
+        })
+        df_desglosado = df_desc.copy()
+        nombre_medico_archivo = medico_elegido.replace(" ", "_").replace("/", "-") if medico_elegido != "Todos los médicos" else "Todos_los_medicos"
+        nombre_archivo = f"Honorarios_{nombre_medico_archivo}.xlsx"
+        buf_hon = crear_excel_bien({"Detalle General": df_general, "Detalle Desglosado": df_desglosado})
+        st.download_button("📥 Descargar este listado en Excel", data=buf_hon, file_name=nombre_archivo, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     else:
         st.info("Ese médico no tiene cargos en ese mes / trámite.")
 
@@ -569,13 +588,18 @@ with tab4:
             c_paciente = buscar_col(cols, ["NOMBRES DEL PACIENTE", "PACIENTE"])
             c_medico = buscar_col(cols, ["NOMBRE DEL MEDICO", "MEDICO", "DOCTOR"])
             c_codigo = buscar_col(cols, ["CODIGO PLANILLADO", "CODIGO"])
-            c_valor = buscar_col(cols, ["VALOR DE CODIGO", "VALOR"])
+            # VALOR GENERAL = VALOR TOTAL A PAGAR POR FACTURACION
+            c_valor = buscar_col(cols, ["VALOR TOTAL A PAGAR POR FACTURACION", "VALOR DE CODIGO", "VALOR"])
+            # VALOR 60% = VALOR TOTAL A PAGAR (directo del Excel)
+            c_valor_60 = buscar_col(cols, ["VALOR TOTAL A PAGAR", "VALOR 60"])
+            # VALOR 40% = VALOR INSTITUCIONAL DE HONORARIOS - 40%
+            c_valor_40 = buscar_col(cols, ["VALOR INSTITUCIONAL DE HONORARIOS", "VALOR 40"])
             c_tramite = buscar_col(cols, ["N TRAMITE", "TRAMITE", "NUMERO TRAMITE"])
             c_desc = buscar_col(cols, ["DESCRIPCION"])
             c_estado = buscar_col(cols, ["ESTADO DE PAGO TRAMITE", "ESTADO DEL TRAMITE", "ESTADO TRAMITE", "ESTADO", "SITUACION"])
             c_fecha = buscar_col(cols, ["FECHA", "FECHA DE ATENCION", "FECHA ATENCION"])
             c_mes = buscar_col(cols, ["MES", "MES ANIO", "MES-AÑO"])
-            st.write(f"Paciente={c_paciente} | Medico={c_medico} | Codigo={c_codigo} | Valor={c_valor} | Tramite={c_tramite} | Estado={c_estado}")
+            st.write(f"Paciente={c_paciente} | Medico={c_medico} | Codigo={c_codigo} | Valor General={c_valor} | Valor 60%={c_valor_60} | Valor 40%={c_valor_40} | Tramite={c_tramite} | Estado={c_estado}")
             if not c_paciente:
                 st.error("No encontré la columna de PACIENTE.")
                 st.stop()
@@ -593,9 +617,16 @@ with tab4:
             df2["estado_tramite"] = df_imp[c_estado].apply(limpiar_estado) if c_estado else "Pendiente"
             df2["estado"] = df2["estado_tramite"]
             df2["estado_pago"] = "Pendiente"
-            df2["valor_40"] = (df2["valor"] * 0.40).round(2)
+            # VALOR 40% y 60% DIRECTO DEL EXCEL, no calculado
+            if c_valor_40:
+                df2["valor_40"] = pd.to_numeric(df_imp[c_valor_40], errors="coerce").fillna(0)
+            else:
+                df2["valor_40"] = (df2["valor"] * 0.40).round(2)
             df2["valor_50"] = (df2["valor"] * 0.50).round(2)
-            df2["valor_60"] = (df2["valor"] * 0.60).round(2)
+            if c_valor_60:
+                df2["valor_60"] = pd.to_numeric(df_imp[c_valor_60], errors="coerce").fillna(0)
+            else:
+                df2["valor_60"] = (df2["valor"] * 0.60).round(2)
             df2["valor_pagado"] = 0
             df2["es_paquete"] = 0
             df2 = df2[~df2["paciente"].str.lower().isin(["", "nan", "none", "nat"])]
