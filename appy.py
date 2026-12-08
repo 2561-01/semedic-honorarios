@@ -26,6 +26,10 @@ st.markdown("""
 
 if "login" not in st.session_state:
     st.session_state.login = False
+    if "usuario" not in st.session_state:
+    st.session_state.usuario = ""
+if "rol" not in st.session_state:
+    st.session_state.rol = 
 if not st.session_state.login:
     st.markdown('<div style="display:flex;justify-content:center;padding-top:60px;"><div style="width:420px;text-align:center;"><div style="background:#0B2A6B;color:white;width:60px;height:60px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:24px;margin:0 auto;">HS</div><h2 style="margin:10px 0 0;">Hospital Semedic</h2><p style="color:#0B2A6B;font-weight:800;letter-spacing:1px;font-size:13px;">HONORARIOS MÉDICOS</p></div></div>', unsafe_allow_html=True)
     c = st.columns([1,1,1])[1]
