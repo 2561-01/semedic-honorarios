@@ -26,10 +26,10 @@ st.markdown("""
 
 if "login" not in st.session_state:
     st.session_state.login = False
-    if "usuario" not in st.session_state:
+if "usuario" not in st.session_state:
     st.session_state.usuario = ""
 if "rol" not in st.session_state:
-    st.session_state.rol = 
+    st.session_state.rol = ""
 if not st.session_state.login:
     st.markdown('<div style="display:flex;justify-content:center;padding-top:60px;"><div style="width:420px;text-align:center;"><div style="background:#0B2A6B;color:white;width:60px;height:60px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:24px;margin:0 auto;">HS</div><h2 style="margin:10px 0 0;">Hospital Semedic</h2><p style="color:#0B2A6B;font-weight:800;letter-spacing:1px;font-size:13px;">HONORARIOS MÉDICOS</p></div></div>', unsafe_allow_html=True)
     c = st.columns([1,1,1])[1]
@@ -474,7 +474,6 @@ with tab2:
                 conn.commit()
                 st.success(f"Se volvieron {len(df)} a Pendiente")
                 st.rerun()
-        # === DESCARGA 2 PESTAÑAS CON NOMBRE DEL MEDICO ===
         df_desc = df_para_mostrar[cols_edit].copy()
         df_desc = df_desc.drop(columns=["seleccionar"], errors="ignore")
         df_general = df.groupby(["medico", "Mes - Año", "tramite", "estado_tramite"]).agg(
@@ -592,11 +591,8 @@ with tab4:
             c_paciente = buscar_col(cols, ["NOMBRES DEL PACIENTE", "PACIENTE"])
             c_medico = buscar_col(cols, ["NOMBRE DEL MEDICO", "MEDICO", "DOCTOR"])
             c_codigo = buscar_col(cols, ["CODIGO PLANILLADO", "CODIGO"])
-            # VALOR GENERAL = VALOR TOTAL A PAGAR POR FACTURACION
             c_valor = buscar_col(cols, ["VALOR TOTAL A PAGAR POR FACTURACION", "VALOR DE CODIGO", "VALOR"])
-            # VALOR 60% = VALOR TOTAL A PAGAR (directo del Excel)
             c_valor_60 = buscar_col(cols, ["VALOR TOTAL A PAGAR", "VALOR 60"])
-            # VALOR 40% = VALOR INSTITUCIONAL DE HONORARIOS - 40%
             c_valor_40 = buscar_col(cols, ["VALOR INSTITUCIONAL DE HONORARIOS", "VALOR 40"])
             c_tramite = buscar_col(cols, ["N TRAMITE", "TRAMITE", "NUMERO TRAMITE"])
             c_desc = buscar_col(cols, ["DESCRIPCION"])
@@ -621,7 +617,6 @@ with tab4:
             df2["estado_tramite"] = df_imp[c_estado].apply(limpiar_estado) if c_estado else "Pendiente"
             df2["estado"] = df2["estado_tramite"]
             df2["estado_pago"] = "Pendiente"
-            # VALOR 40% y 60% DIRECTO DEL EXCEL, no calculado
             if c_valor_40:
                 df2["valor_40"] = pd.to_numeric(df_imp[c_valor_40], errors="coerce").fillna(0)
             else:
