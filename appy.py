@@ -132,6 +132,7 @@ def cargar_honorarios():
 def arreglar_df(df):
     if len(df) == 0:
         return df
+    df = df.copy()
     if "id" not in df.columns:
         df["id"] = range(1, len(df)+1)
     if "valor" not in df.columns:
@@ -142,10 +143,14 @@ def arreglar_df(df):
     df["valor_60"] = pd.to_numeric(df["valor_60"], errors="coerce").fillna(0)
     if "estado_pago" not in df.columns:
         df["estado_pago"] = "Pendiente"
-    df["estado_pago"] = df["estado_pago"].fillna("Pendiente").astype(str).str.strip()
+    df["estado_pago"] = df["estado_pago"].apply(limpiar_estado)
     if "estado_tramite" not in df.columns:
-        df["estado_tramite"] = df["estado"].fillna("Pendiente") if "estado" in df.columns else "Pendiente"
-    df["estado_tramite"] = df["estado_tramite"].fillna("Pendiente").astype(str).str.strip()
+        df["estado_tramite"] = df["estado"].apply(limpiar_estado) if "estado" in df.columns else "Pendiente"
+    df["estado_tramite"] = df["estado_tramite"].apply(limpiar_estado)
+    # Si estado_tramite esta vacio pero estado tiene valor, usar estado
+    if "estado" in df.columns:
+        mask_vacio = df["estado_tramite"].isin(["", "Pendiente", "nan"])
+        df.loc[mask_vacio, "estado_tramite"] = df.loc[mask_vacio, "estado"].apply(limpiar_estado)
     df.loc[df["estado_tramite"].isin(["", "nan"]), "estado_tramite"] = "Pendiente"
     df.loc[df["estado_pago"].isin(["", "nan"]), "estado_pago"] = "Pendiente"
     if "tramite" not in df.columns:
@@ -186,30 +191,58 @@ def crear_excel_bien(dfs_dict):
     return buffer
 
 def limpiar_estado(valor):
-    if pd.isna(valor) or str(valor).strip() == "":
+    if pd.isna(valor) or str(valor).strip() == "" or str(valor).strip().lower() in ["nan", "none", "nat"]:
         return "Pendiente"
     v = str(valor).strip()
-    vu = v.upper()
-    if vu in ["PAGADO", "PAGADA"]:
-        return "Pagado"
-    if vu in ["LIQUIDADO", "LIQUIDADA"]:
-        return "Liquidado"
-    if vu in ["DESPACHADO", "DESPACHADA"]:
-        return "Despachado"
-    if vu in ["PENDIENTE"]:
-        return "Pendiente"
-    return v
+    # Quitar tildes para comparar, pero devolver bonito
+    vu = v.upper().replace("Á","A").replace("É","E").replace("Í","I").replace("Ó","O").replace("Ú","U").strip()
+    mapa = {
+        "PAGADO": "Pagado",
+        "PAGADA": "Pagado",
+        "LIQUIDADO": "Liquidado",
+        "LIQUIDADA": "Liquidado",
+        "ENTREGADO": "Entregado",
+        "ENTREGADA": "Entregado",
+        "AUDITADO DOCUMENTAL": "Auditado Documental",
+        "AUDITADO MEDICO": "Auditado Médico",
+        "AUDITADO MEDICA": "Auditado Médico",
+        "DESPACHADO": "Despachado",
+        "DESPACHADA": "Despachado",
+        "RECIBIDO ISSPOL": "Recibido ISSPOL",
+        "EN TRAMITE": "En Trámite",
+        "OBSERVADO": "Observado",
+        "OBSERVADA": "Observado",
+        "RECHAZADO": "Rechazado",
+        "RECHAZADA": "Rechazado",
+        "PENDIENTE": "Pendiente",
+    }
+    if vu in mapa:
+        return mapa[vu]
+    # Si no esta en el mapa, devolver en formato Titulo para que no queden duplicados por mayusculas
+    return v.strip().title()
 
 def buscar_col(cols, posibles):
-    cols_norm = {str(c).strip().upper().replace("Á","A").replace("É","E").replace("Í","I").replace("Ó","O").replace("Ú","U"): c for c in cols}
+    # Normalizar: quitar tildes y espacios dobles
+    def norm(s):
+        return str(s).strip().upper().replace("Á","A").replace("É","E").replace("Í","I").replace("Ó","O").replace("Ú","U")
+    cols_norm = {norm(c): c for c in cols}
+    # 1. Coincidencia exacta primero
     for p in posibles:
-        pn = p.upper().replace("Á","A").replace("É","E")
+        pn = norm(p)
         if pn in cols_norm:
             return cols_norm[pn]
+    # 2. Coincidencia por contenido - preferir la columna mas larga / mas especifica
+    # Esto evita que "ESTADO" agarre "ESTADO DE PAGO" cuando buscamos "ESTADO DE PAGO TRAMITE"
+    mejor = None
+    mejor_len = -1
+    for p in posibles:
+        pn = norm(p)
         for cn, orig in cols_norm.items():
-            if pn in cn:
-                return orig
-    return None
+            if pn in cn or cn in pn:
+                if len(cn) > mejor_len:
+                    mejor = orig
+                    mejor_len = len(cn)
+    return mejor
 
 def leer_excel_auto(archivo):
     if archivo.name.endswith(".csv"):
@@ -391,7 +424,7 @@ with tab2:
         st.markdown('<div class="box-verde">', unsafe_allow_html=True)
         col_n1, col_n2, col_btn = st.columns([1, 1, 1])
         with col_n1:
-            nuevo_estado_tramite = st.selectbox("🔵 Nuevo Estado TRÁMITE ⬇️", ["No cambiar trámite", "Pagado", "Liquidado", "Despachado", "Auditado Documental", "Auditado Médico", "Recibido ISSPOL", "En Trámite", "Observado", "Pendiente", "Rechazado"], key="nuevo_tramite_facil")
+            nuevo_estado_tramite = st.selectbox("🔵 Nuevo Estado TRÁMITE ⬇️", ["No cambiar trámite", "Pagado", "Liquidado", "Despachado", "Auditado Documental", "Auditado Médico", "Recibido ISSPOL", "En Trámite", "Observado", "Pendiente", "Rechazado", "Entregado"], key="nuevo_tramite_facil")
         with col_n2:
             nuevo_estado_pago = st.selectbox("🟢 Nuevo Estado PAGO AL MÉDICO ⬇️", ["No cambiar pago", "Pagado", "Pendiente"], key="nuevo_pago_facil")
         with col_btn:
@@ -530,7 +563,8 @@ with tab4:
             c_valor = buscar_col(cols, ["VALOR DE CODIGO", "VALOR"])
             c_tramite = buscar_col(cols, ["N TRAMITE", "TRAMITE", "NUMERO TRAMITE"])
             c_desc = buscar_col(cols, ["DESCRIPCION"])
-            c_estado = buscar_col(cols, ["ESTADO DEL TRAMITE", "ESTADO TRAMITE", "ESTADO", "SITUACION"])
+            # IMPORTANTE: buscar primero la columna larga ESTADO DE PAGO TRAMITE
+            c_estado = buscar_col(cols, ["ESTADO DE PAGO TRAMITE", "ESTADO DEL TRAMITE", "ESTADO TRAMITE", "ESTADO", "SITUACION"])
             c_fecha = buscar_col(cols, ["FECHA", "FECHA DE ATENCION", "FECHA ATENCION"])
             c_mes = buscar_col(cols, ["MES", "MES ANIO", "MES-AÑO"])
             df2 = pd.DataFrame()
@@ -590,7 +624,7 @@ with tab5:
         try:
             df_imp = leer_excel_auto(archivo2)
             cols = list(df_imp.columns)
-            c_estado2 = buscar_col(cols, ["ESTADO DEL TRAMITE", "ESTADO TRAMITE", "ESTADO", "SITUACION", "ESTATUS"])
+            c_estado2 = buscar_col(cols, ["ESTADO DE PAGO TRAMITE", "ESTADO DEL TRAMITE", "ESTADO TRAMITE", "ESTADO", "SITUACION", "ESTATUS"])
             c_tramite2 = buscar_col(cols, ["N TRAMITE", "TRAMITE", "NUMERO TRAMITE", "NUMERO DE TRAMITE"])
             c_paciente2 = buscar_col(cols, ["NOMBRES DEL PACIENTE", "PACIENTE"])
             c_codigo2 = buscar_col(cols, ["CODIGO PLANILLADO", "CODIGO"])
@@ -607,20 +641,27 @@ with tab5:
                     pac = str(row[c_paciente2]).strip() if c_paciente2 else ""
                     cod = str(row[c_codigo2]).strip() if c_codigo2 else ""
                     estado_nuevo = limpiar_estado(row[c_estado2])
-                    cur = None
-                    if pac and tram and cod:
-                        cur = conn.execute("SELECT rowid FROM honorarios WHERE paciente=? AND tramite=? AND codigo=?", (pac, tram, cod)).fetchone()
-                    if not cur and tram != "" and tram.lower() != "nan":
-                        cur = conn.execute("SELECT rowid FROM honorarios WHERE tramite=?", (tram,)).fetchone()
-                    if not cur and pac and cod:
-                        cur = conn.execute("SELECT rowid FROM honorarios WHERE paciente=? AND codigo=?", (pac, cod)).fetchone()
-                    if cur:
-                        conn.execute("UPDATE honorarios SET estado_tramite=?, estado=? WHERE rowid=?", (estado_nuevo, estado_nuevo, int(cur[0])))
-                        actualizados += 1
-                    else:
+                    actualizado_esta_fila = False
+                    # CORREGIDO: actualizar TODOS los cargos de ese tramite, no solo 1
+                    if pac and tram and cod and pac.lower() not in ["nan", "none", ""]:
+                        cur = conn.execute("UPDATE honorarios SET estado_tramite=?, estado=? WHERE paciente=? AND tramite=? AND codigo=?", (estado_nuevo, estado_nuevo, pac, tram, cod))
+                        if cur.rowcount > 0:
+                            actualizados += cur.rowcount
+                            actualizado_esta_fila = True
+                    if not actualizado_esta_fila and tram != "" and tram.lower() != "nan":
+                        cur = conn.execute("UPDATE honorarios SET estado_tramite=?, estado=? WHERE tramite=?", (estado_nuevo, estado_nuevo, tram))
+                        if cur.rowcount > 0:
+                            actualizados += cur.rowcount
+                            actualizado_esta_fila = True
+                    if not actualizado_esta_fila and pac and cod:
+                        cur = conn.execute("UPDATE honorarios SET estado_tramite=?, estado=? WHERE paciente=? AND codigo=?", (estado_nuevo, estado_nuevo, pac, cod))
+                        if cur.rowcount > 0:
+                            actualizados += cur.rowcount
+                            actualizado_esta_fila = True
+                    if not actualizado_esta_fila:
                         no_encontrados += 1
                 conn.commit()
-                st.success(f"✅ ¡Actualizado solo! Actualizados: {actualizados} | No encontrados: {no_encontrados}")
+                st.success(f"✅ ¡Actualizado! Cargos actualizados: {actualizados} | Filas del Excel no encontradas: {no_encontrados}")
                 st.balloons()
         except Exception as e:
             st.error(f"Error: {e}")
@@ -635,7 +676,6 @@ with tab7:
     if len(df_all_hon) == 0:
         st.info("Aún no hay trámites cargados.")
     else:
-        # Calculamos desde-hasta con la fecha real
         df_fechas = df_all_hon[df_all_hon["fecha"] != ""].copy()
         if len(df_fechas) > 0:
             df_fechas["fecha_dt"] = pd.to_datetime(df_fechas["fecha"], errors="coerce")
@@ -649,7 +689,6 @@ with tab7:
             fecha_hasta = None
             mes_desde = ""
             mes_hasta = ""
-        # CAJA AZUL ARRIBA: DESDE - HASTA
         st.markdown('<div class="box-azul">', unsafe_allow_html=True)
         c1, c2, c3 = st.columns(3)
         with c1:
@@ -666,7 +705,6 @@ with tab7:
             st.write(f"Total trámites: **{df_all_hon['tramite'].nunique()}** | Total cargos: **{len(df_all_hon)}**")
         st.markdown('</div>', unsafe_allow_html=True)
         st.write("")
-        # FILTRO DESDE-HASTA PARA VERIFICAR UN RANGO
         st.write("**Verificar un rango:** Elige desde qué Mes-Año hasta qué Mes-Año quieres verificar")
         meses_todos = sorted([m for m in df_all_hon["Mes - Año"].dropna().astype(str).unique() if m not in ["", "nan"]], key=ordenar_mes_anio)
         col_d, col_h = st.columns(2)
@@ -674,7 +712,6 @@ with tab7:
             mes_desde_sel = st.selectbox("📅 Desde Mes - Año ⬇️", meses_todos, index=0, key="verif_desde")
         with col_h:
             mes_hasta_sel = st.selectbox("📅 Hasta Mes - Año ⬇️", meses_todos, index=len(meses_todos)-1 if len(meses_todos) > 0 else 0, key="verif_hasta")
-        # Filtramos por rango de meses
         idx_desde = meses_todos.index(mes_desde_sel) if mes_desde_sel in meses_todos else 0
         idx_hasta = meses_todos.index(mes_hasta_sel) if mes_hasta_sel in meses_todos else len(meses_todos)-1
         if idx_desde > idx_hasta:
@@ -684,7 +721,6 @@ with tab7:
         st.write(f"En el rango **{mes_desde_sel} hasta {mes_hasta_sel}** tienes: **{df_rango['tramite'].nunique()}** trámites, **{len(df_rango)}** cargos, Total 60%: **${df_rango['valor_60'].sum():,.2f}**")
         st.divider()
         st.write("**Resumen por Mes - Año - ¿Qué tienes cargado en cada mes?**")
-        # Resumen por mes
         resumen_mes = []
         for mes in meses_todos:
             df_m = df_all_hon[df_all_hon["Mes - Año"] == mes]
