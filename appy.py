@@ -2,11 +2,12 @@ import streamlit as st
 import pandas as pd
 import os
 from io import BytesIO
+import unicodedata
+import difflib
 
 st.set_page_config(page_title="SEMEDIC - Honorarios", layout="wide")
 ARCHIVO = "honorarios.csv"
 
-# ============ USUARIOS ============
 USUARIOS = {
     "admin": {"clave": "semedic2026", "rol": "admin"},
     "consulta": {"clave": "consulta2026", "rol": "consulta"},
@@ -33,11 +34,66 @@ if not st.session_state.login:
 
 ES_CONSULTA = st.session_state.rol == "consulta"
 
-# ============ FUNCIONES ============
+# ============ UNIFICAR MEDICOS - NUEVO ============
+def quitar_tildes(texto):
+    if pd.isna(texto):
+        return ""
+    texto = str(texto).strip().upper()
+    texto = "".join(c for c in unicodedata.normalize("NFD", texto) if unicodedata.category(c) != "Mn")
+    texto = " ".join(texto.split())  # quita espacios dobles
+    return texto
+
+def unificar_medicos(df):
+    """Unifica nombres de médicos parecidos. Devuelve df con NOMBRE DEL MEDICO ya unificado."""
+    if len(df) == 0 or "NOMBRE DEL MEDICO" not in df.columns:
+        return df
+    df = df.copy()
+    # 1. Normalizar: sin tildes, mayúsculas, sin espacios de más
+    df["MEDICO_NORM"] = df["NOMBRE DEL MEDICO"].astype(str).apply(quitar_tildes)
+    df.loc[df["MEDICO_NORM"].isin(["", "NAN", "NONE"]), "MEDICO_NORM"] = ""
+
+    # 2. Encontrar nombre canónico: el más largo / más completo de cada grupo parecido
+    nombres_unicos = sorted([n for n in df["MEDICO_NORM"].unique() if n != ""], key=len, reverse=True)
+    mapa = {}  # nombre_norm -> nombre_canonico
+    canonicos = []
+    for nombre in nombres_unicos:
+        encontrado = None
+        for can in canonicos:
+            # Si uno contiene al otro o son 90% iguales, es el mismo médico
+            # Ej: GARCIA LOPEZ MARIO  vs  GARCIA LOPEZ MARIO GIOVANNY
+            sim = difflib.SequenceMatcher(None, nombre, can).ratio()
+            if nombre in can or can in nombre or sim >= 0.90:
+                encontrado = can
+                break
+        if encontrado is None:
+            canonicos.append(nombre)
+            mapa[nombre] = nombre
+        else:
+            mapa[nombre] = encontrado
+
+    # 3. Aplicar: el nombre que se muestra es el canónico, en formato bonito
+    # Guardar el nombre original más completo para mostrar
+    # Buscamos el nombre original más largo que corresponda a ese canónico
+    original_por_canonico = {}
+    for _, row in df.iterrows():
+        norm = row["MEDICO_NORM"]
+        can = mapa.get(norm, norm)
+        orig = str(row["NOMBRE DEL MEDICO"]).strip()
+        if can not in original_por_canonico or len(orig) > len(original_por_canonico[can]):
+            original_por_canonico[can] = orig
+
+    df["NOMBRE DEL MEDICO"] = df["MEDICO_NORM"].map(mapa).map(original_por_canonico)
+    df = df.drop(columns=["MEDICO_NORM"])
+    return df
+
 def cargar_datos():
     if os.path.exists(ARCHIVO):
         try:
-            return pd.read_csv(ARCHIVO)
+            df = pd.read_csv(ARCHIVO)
+            df.columns = [str(c).strip().upper() for c in df.columns]
+            # Unificar al cargar
+            df = unificar_medicos(df)
+            return df
         except:
             return pd.DataFrame()
     return pd.DataFrame()
@@ -137,6 +193,7 @@ if "df" not in st.session_state:
 df = st.session_state.df
 if len(df) > 0:
     df.columns = [str(c).strip().upper() for c in df.columns]
+    df = unificar_medicos(df)
     st.session_state.df = df
 
 st.sidebar.title("SEMEDIC")
@@ -166,11 +223,15 @@ else:
 if not ES_CONSULTA:
     with tab1:
         st.header("Directorio Médico")
+        st.info("Nombres ya unificados: sin tildes, sin duplicados por escritura diferente.")
         if len(df) > 0 and "NOMBRE DEL MEDICO" in df.columns:
+            # Mostrar cuántos se unificaron
             d = df[["NOMBRE DEL MEDICO","ESPECIALIDAD"]].drop_duplicates().sort_values("NOMBRE DEL MEDICO")
-            st.dataframe(d, use_container_width=True)
-            st.write(f"Médicos: {len(d)}")
-            st.download_button("⬇️ Descargar Directorio en Excel", descargar_excel(d, "directorio.xlsx"), "directorio_medico.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            # Si un médico tiene varias especialidades, las une
+            d_group = d.groupby("NOMBRE DEL MEDICO")["ESPECIALIDAD"].apply(lambda x: " / ".join(sorted([str(v) for v in x.dropna().unique() if str(v).strip() not in ["", "nan"]]))).reset_index()
+            st.dataframe(d_group, use_container_width=True)
+            st.write(f"Médicos unificados: {len(d_group)}")
+            st.download_button("⬇️ Descargar Directorio en Excel", descargar_excel(d_group, "directorio.xlsx"), "directorio_medico.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         else:
             st.info("Sin datos.")
 
@@ -183,7 +244,7 @@ with tab2:
     else:
         c1, c2, c3, c4 = st.columns(4)
         lista_medicos = ["TODOS"] + sorted(df["NOMBRE DEL MEDICO"].dropna().unique().tolist()) if "NOMBRE DEL MEDICO" in df.columns else ["TODOS"]
-        medico_sel = c1.selectbox("Filtrar por Médico", lista_medicos)
+        medico_sel = c1.selectbox("Filtrar por Médico (ya unificado)", lista_medicos)
         lista_estados = ["TODOS"] + sorted(df["ESTADO DE PAGO TRAMITE PRIMERA VEZ"].dropna().unique().tolist()) if "ESTADO DE PAGO TRAMITE PRIMERA VEZ" in df.columns else ["TODOS"]
         estado_sel = c2.selectbox("Estado de Trámite", lista_estados)
         lista_seguros = ["TODOS"] + sorted(df["SEGURO"].dropna().unique().tolist()) if "SEGURO" in df.columns else ["TODOS"]
@@ -242,7 +303,7 @@ if not ES_CONSULTA:
             st.info("Sin datos.")
     with tab4:
         st.header("Importar Archivos - FORMATO FINAL")
-        st.info("Lee SIEMPRE la hoja FORMATO FINAL. Si el registro ya existe, solo ACTUALIZA, NO duplica.")
+        st.info("Lee SIEMPRE la hoja FORMATO FINAL. Unifica nombres de médicos y si el registro ya existe, solo ACTUALIZA, NO duplica.")
         uploaded = st.file_uploader("Sube tu Excel", type=["xlsx","xls"], key="imp")
         if uploaded is not None:
             try:
@@ -258,6 +319,8 @@ if not ES_CONSULTA:
             df_new.columns = [str(c).strip().upper() for c in df_new.columns]
             st.write(f"Filas en bruto: {len(df_new)}")
             df_new = df_new[df_new["NOMBRES DEL PACIENTE"].notna() & (df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip() != "")]
+            # UNIFICAR MEDICOS ANTES DE CARGAR
+            df_new = unificar_medicos(df_new)
             st.write(f"Filas con paciente real: {len(df_new)}")
             df_new["LLAVE"] = (
                 df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip().str.upper() + "|" +
@@ -299,9 +362,10 @@ if not ES_CONSULTA:
                         df_ex = df_ex.reset_index()
                     df_final = pd.concat([df_ex, df_nuevos], ignore_index=True)
                     nuevos, actualizados = len(df_nuevos), len(df_act)
+                df_final = unificar_medicos(df_final)
                 st.session_state.df = df_final
                 guardar_datos(df_final)
-                st.success(f"Listo ✅ Nuevos: {nuevos} | Actualizados: {actualizados} | Total: {len(df_final)}")
+                st.success(f"Listo ✅ Nuevos: {nuevos} | Actualizados: {actualizados} | Total: {len(df_final)} | Médicos unificados: {df_final['NOMBRE DEL MEDICO'].nunique() if len(df_final)>0 else 0}")
                 st.rerun()
     with tab5:
         st.header("Actualizar Estados por Excel")
@@ -329,10 +393,10 @@ if not ES_CONSULTA:
     with tab6:
         st.header("Gestión")
         med_n = df["NOMBRE DEL MEDICO"].nunique() if len(df) > 0 and "NOMBRE DEL MEDICO" in df.columns else 0
-        st.write(f"Total registros: **{len(df)}** | Médicos: **{med_n}**")
+        st.write(f"Total registros: **{len(df)}** | Médicos unificados: **{med_n}**")
         st.divider()
         if len(df) > 0:
-            st.subheader("Resumen por Médico - Pagos")
+            st.subheader("Resumen por Médico - Pagos (ya unificado)")
             resumen_med = df.groupby("NOMBRE DEL MEDICO").agg(
                 Registros=("NOMBRES DEL PACIENTE","count"),
                 Valor_Total=("VALOR TOTAL A PAGAR", lambda x: pd.to_numeric(x, errors="coerce").sum())
