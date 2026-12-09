@@ -4,9 +4,11 @@ import os
 from io import BytesIO
 import unicodedata
 import difflib
+import sqlite3
 
 st.set_page_config(page_title="SEMEDIC - Honorarios", layout="wide")
 ARCHIVO = "honorarios.csv"
+ARCHIVO_DB = "honorarios.db"
 
 USUARIOS = {
     "admin": {"clave": "semedic2026", "rol": "admin"},
@@ -34,33 +36,26 @@ if not st.session_state.login:
 
 ES_CONSULTA = st.session_state.rol == "consulta"
 
-# ============ UNIFICAR MEDICOS - NUEVO ============
 def quitar_tildes(texto):
     if pd.isna(texto):
         return ""
     texto = str(texto).strip().upper()
     texto = "".join(c for c in unicodedata.normalize("NFD", texto) if unicodedata.category(c) != "Mn")
-    texto = " ".join(texto.split())  # quita espacios dobles
+    texto = " ".join(texto.split())
     return texto
 
 def unificar_medicos(df):
-    """Unifica nombres de médicos parecidos. Devuelve df con NOMBRE DEL MEDICO ya unificado."""
     if len(df) == 0 or "NOMBRE DEL MEDICO" not in df.columns:
         return df
     df = df.copy()
-    # 1. Normalizar: sin tildes, mayúsculas, sin espacios de más
     df["MEDICO_NORM"] = df["NOMBRE DEL MEDICO"].astype(str).apply(quitar_tildes)
     df.loc[df["MEDICO_NORM"].isin(["", "NAN", "NONE"]), "MEDICO_NORM"] = ""
-
-    # 2. Encontrar nombre canónico: el más largo / más completo de cada grupo parecido
     nombres_unicos = sorted([n for n in df["MEDICO_NORM"].unique() if n != ""], key=len, reverse=True)
-    mapa = {}  # nombre_norm -> nombre_canonico
+    mapa = {}
     canonicos = []
     for nombre in nombres_unicos:
         encontrado = None
         for can in canonicos:
-            # Si uno contiene al otro o son 90% iguales, es el mismo médico
-            # Ej: GARCIA LOPEZ MARIO  vs  GARCIA LOPEZ MARIO GIOVANNY
             sim = difflib.SequenceMatcher(None, nombre, can).ratio()
             if nombre in can or can in nombre or sim >= 0.90:
                 encontrado = can
@@ -70,10 +65,6 @@ def unificar_medicos(df):
             mapa[nombre] = nombre
         else:
             mapa[nombre] = encontrado
-
-    # 3. Aplicar: el nombre que se muestra es el canónico, en formato bonito
-    # Guardar el nombre original más completo para mostrar
-    # Buscamos el nombre original más largo que corresponda a ese canónico
     original_por_canonico = {}
     for _, row in df.iterrows():
         norm = row["MEDICO_NORM"]
@@ -81,25 +72,77 @@ def unificar_medicos(df):
         orig = str(row["NOMBRE DEL MEDICO"]).strip()
         if can not in original_por_canonico or len(orig) > len(original_por_canonico[can]):
             original_por_canonico[can] = orig
-
     df["NOMBRE DEL MEDICO"] = df["MEDICO_NORM"].map(mapa).map(original_por_canonico)
     df = df.drop(columns=["MEDICO_NORM"])
     return df
 
+def asegurar_estado_pago_medico(df):
+    if len(df) == 0:
+        return df
+    if "ESTADO DE PAGO MEDICO" not in df.columns:
+        df["ESTADO DE PAGO MEDICO"] = "PENDIENTE"
+    df["ESTADO DE PAGO MEDICO"] = df["ESTADO DE PAGO MEDICO"].fillna("PENDIENTE").replace("", "PENDIENTE")
+    df["ESTADO DE PAGO MEDICO"] = df["ESTADO DE PAGO MEDICO"].astype(str).str.strip().str.upper()
+    df.loc[~df["ESTADO DE PAGO MEDICO"].isin(["PAGADO", "PENDIENTE"]), "ESTADO DE PAGO MEDICO"] = "PENDIENTE"
+    return df
+
+def cargar_desde_db():
+    # Lee honorarios.db, que es donde está tu información vieja
+    if not os.path.exists(ARCHIVO_DB):
+        return pd.DataFrame()
+    try:
+        con = sqlite3.connect(ARCHIVO_DB)
+        tablas = pd.read_sql("SELECT name FROM sqlite_master WHERE type='table'", con)
+        if len(tablas) == 0:
+            return pd.DataFrame()
+        # Busca la tabla que tenga los honorarios
+        nombre_tabla = None
+        for t in tablas["name"].tolist():
+            if "honorario" in t.lower() or "medico" in t.lower() or "pago" in t.lower():
+                nombre_tabla = t
+                break
+        if nombre_tabla is None:
+            nombre_tabla = tablas["name"].iloc[0]
+        df = pd.read_sql(f'SELECT * FROM "{nombre_tabla}"', con)
+        con.close()
+        return df
+    except Exception as e:
+        st.warning(f"No se pudo leer honorarios.db: {e}")
+        return pd.DataFrame()
+
 def cargar_datos():
+    df_db = cargar_desde_db()
+    df_csv = pd.DataFrame()
     if os.path.exists(ARCHIVO):
         try:
-            df = pd.read_csv(ARCHIVO)
-            df.columns = [str(c).strip().upper() for c in df.columns]
-            # Unificar al cargar
-            df = unificar_medicos(df)
-            return df
+            df_csv = pd.read_csv(ARCHIVO)
         except:
-            return pd.DataFrame()
-    return pd.DataFrame()
+            df_csv = pd.DataFrame()
+    # Si hay en los 2, los une sin duplicar
+    if len(df_db) > 0 and len(df_csv) > 0:
+        df = pd.concat([df_db, df_csv], ignore_index=True)
+    elif len(df_db) > 0:
+        df = df_db
+    else:
+        df = df_csv
+    if len(df) > 0:
+        df.columns = [str(c).strip().upper() for c in df.columns]
+        # Quita columnas de sistema de sqlite
+        if "INDEX" in df.columns:
+            df = df.drop(columns=["INDEX"])
+        df = unificar_medicos(df)
+        df = asegurar_estado_pago_medico(df)
+    return df
 
 def guardar_datos(df):
+    # Guarda en los 2 lados para que no se pierda nunca más
     df.to_csv(ARCHIVO, index=False)
+    try:
+        con = sqlite3.connect(ARCHIVO_DB)
+        df.to_sql("honorarios", con, if_exists="replace", index=False)
+        con.close()
+    except:
+        pass
 
 def descargar_excel(df, nombre):
     output = BytesIO()
@@ -114,7 +157,8 @@ def descargar_informe_medico(df_f):
         "VALOR OBJETADO", "VALOR TOTAL A PAGAR",
         "SEGURO", "NOMBRE DEL MEDICO", "ESPECIALIDAD",
         "ESTADO DE PAGO TRAMITE PRIMERA VEZ",
-        "ESTADO DE PAGO DE OBJECION"
+        "ESTADO DE PAGO DE OBJECION",
+        "ESTADO DE PAGO MEDICO"
     ]
     columnas_detalle = [c for c in columnas_detalle if c in df_f.columns]
     df_detalle = df_f[columnas_detalle].copy()
@@ -125,7 +169,7 @@ def descargar_informe_medico(df_f):
         df_temp["VALOR TOTAL A PAGAR_NUM"] = pd.to_numeric(df_temp["VALOR TOTAL A PAGAR"], errors="coerce").fillna(0)
         df_temp["VALOR OBJETADO_NUM"] = pd.to_numeric(df_temp["VALOR OBJETADO"], errors="coerce").fillna(0) if "VALOR OBJETADO" in df_temp.columns else 0
         df_resumen = df_temp.groupby(
-            ["CODIGO PLANILLADO", "DESCRIPCION", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION"],
+            ["CODIGO PLANILLADO", "DESCRIPCION", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO MEDICO"],
             dropna=False
         ).agg(
             Cantidad=("CODIGO PLANILLADO", "count"),
@@ -135,7 +179,7 @@ def descargar_informe_medico(df_f):
         ).reset_index().sort_values("VALOR_TOTAL_A_PAGAR", ascending=False)
         total_row = pd.DataFrame([{
             "CODIGO PLANILLADO": "TOTAL GENERAL", "DESCRIPCION": "",
-            "ESTADO DE PAGO TRAMITE PRIMERA VEZ": "", "ESTADO DE PAGO DE OBJECION": "",
+            "ESTADO DE PAGO TRAMITE PRIMERA VEZ": "", "ESTADO DE PAGO DE OBJECION": "", "ESTADO DE PAGO MEDICO": "",
             "Cantidad": df_resumen["Cantidad"].sum(),
             "Valor_Codigo_Total": df_resumen["Valor_Codigo_Total"].sum(),
             "Valor_Objetado_Total": df_resumen["Valor_Objetado_Total"].sum(),
@@ -151,7 +195,7 @@ def descargar_informe_medico(df_f):
         df_t["N TRAMITE"] = df_t["N TRAMITE"].astype(str)
         df_tramite_resumen = df_t.groupby(
             ["N TRAMITE", "MES Y AÑO", "SEGURO", "NOMBRE DEL MEDICO",
-             "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION"],
+             "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO MEDICO"],
             dropna=False
         ).agg(
             Cantidad_Registros=("NOMBRES DEL PACIENTE", "count"),
@@ -166,7 +210,7 @@ def descargar_informe_medico(df_f):
         columnas_pacientes = [
             "N TRAMITE", "MES Y AÑO", "NOMBRES DEL PACIENTE", "FECHA",
             "CODIGO PLANILLADO", "DESCRIPCION", "VALOR TOTAL A PAGAR",
-            "NOMBRE DEL MEDICO", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION"
+            "NOMBRE DEL MEDICO", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO MEDICO"
         ]
         columnas_pacientes = [c for c in columnas_pacientes if c in df_f.columns]
         df_pacientes_tramite = df_f[columnas_pacientes].copy()
@@ -194,6 +238,7 @@ df = st.session_state.df
 if len(df) > 0:
     df.columns = [str(c).strip().upper() for c in df.columns]
     df = unificar_medicos(df)
+    df = asegurar_estado_pago_medico(df)
     st.session_state.df = df
 
 st.sidebar.title("SEMEDIC")
@@ -223,14 +268,11 @@ else:
 if not ES_CONSULTA:
     with tab1:
         st.header("Directorio Médico")
-        st.info("Nombres ya unificados: sin tildes, sin duplicados por escritura diferente.")
         if len(df) > 0 and "NOMBRE DEL MEDICO" in df.columns:
-            # Mostrar cuántos se unificaron
             d = df[["NOMBRE DEL MEDICO","ESPECIALIDAD"]].drop_duplicates().sort_values("NOMBRE DEL MEDICO")
-            # Si un médico tiene varias especialidades, las une
             d_group = d.groupby("NOMBRE DEL MEDICO")["ESPECIALIDAD"].apply(lambda x: " / ".join(sorted([str(v) for v in x.dropna().unique() if str(v).strip() not in ["", "nan"]]))).reset_index()
             st.dataframe(d_group, use_container_width=True)
-            st.write(f"Médicos unificados: {len(d_group)}")
+            st.write(f"Médicos: {len(d_group)}")
             st.download_button("⬇️ Descargar Directorio en Excel", descargar_excel(d_group, "directorio.xlsx"), "directorio_medico.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         else:
             st.info("Sin datos.")
@@ -242,19 +284,24 @@ with tab2:
     if len(df) == 0:
         st.info("Sin registros. Importa en FORMATO FINAL.")
     else:
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2, c3, c4, c5 = st.columns(5)
         lista_medicos = ["TODOS"] + sorted(df["NOMBRE DEL MEDICO"].dropna().unique().tolist()) if "NOMBRE DEL MEDICO" in df.columns else ["TODOS"]
-        medico_sel = c1.selectbox("Filtrar por Médico (ya unificado)", lista_medicos)
+        medico_sel = c1.selectbox("Filtrar por Médico", lista_medicos)
         lista_estados = ["TODOS"] + sorted(df["ESTADO DE PAGO TRAMITE PRIMERA VEZ"].dropna().unique().tolist()) if "ESTADO DE PAGO TRAMITE PRIMERA VEZ" in df.columns else ["TODOS"]
         estado_sel = c2.selectbox("Estado de Trámite", lista_estados)
+        lista_pago_med = ["TODOS", "PAGADO", "PENDIENTE"]
+        pago_med_sel = c3.selectbox("Estado Pago Médico", lista_pago_med)
         lista_seguros = ["TODOS"] + sorted(df["SEGURO"].dropna().unique().tolist()) if "SEGURO" in df.columns else ["TODOS"]
-        seguro_sel = c3.selectbox("Seguro", lista_seguros)
-        buscar = c4.text_input("Buscar Paciente / Trámite")
+        seguro_sel = c4.selectbox("Seguro", lista_seguros)
+        buscar = c5.text_input("Buscar Paciente / Trámite")
         df_f = df.copy()
+        df_f["_idx"] = df_f.index
         if medico_sel != "TODOS":
             df_f = df_f[df_f["NOMBRE DEL MEDICO"] == medico_sel]
         if estado_sel != "TODOS":
             df_f = df_f[df_f["ESTADO DE PAGO TRAMITE PRIMERA VEZ"] == estado_sel]
+        if pago_med_sel != "TODOS":
+            df_f = df_f[df_f["ESTADO DE PAGO MEDICO"] == pago_med_sel]
         if seguro_sel != "TODOS":
             df_f = df_f[df_f["SEGURO"] == seguro_sel]
         if buscar:
@@ -266,27 +313,81 @@ with tab2:
             valor_codigo = pd.to_numeric(df_f["VALOR DE CODIGO"], errors="coerce").fillna(0).sum() if "VALOR DE CODIGO" in df_f.columns else 0
             valor_pagar = pd.to_numeric(df_f["VALOR TOTAL A PAGAR"], errors="coerce").fillna(0).sum() if "VALOR TOTAL A PAGAR" in df_f.columns else 0
             valor_objetado = pd.to_numeric(df_f["VALOR OBJETADO"], errors="coerce").fillna(0).sum() if "VALOR OBJETADO" in df_f.columns else 0
+            resumen_pago = df_f.groupby("ESTADO DE PAGO MEDICO").agg(Cantidad=("ESTADO DE PAGO MEDICO","count"), Valor=("VALOR TOTAL A PAGAR", lambda x: pd.to_numeric(x, errors="coerce").sum())).reset_index() if "VALOR TOTAL A PAGAR" in df_f.columns else df_f.groupby("ESTADO DE PAGO MEDICO").size().reset_index(name="Cantidad")
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Registros filtrados", len(df_f))
             m2.metric("Valor de Código", f"${valor_codigo:,.2f}")
             m3.metric("Valor Total a Pagar Médico", f"${valor_pagar:,.2f}")
             m4.metric("Valor Objetado", f"${valor_objetado:,.2f}")
+            st.subheader("Resumen Estado Pago Médico")
+            st.dataframe(resumen_pago, use_container_width=True)
             if "ESTADO DE PAGO TRAMITE PRIMERA VEZ" in df_f.columns:
                 st.subheader("Resumen por Estado de Trámite")
                 resumen = df_f.groupby("ESTADO DE PAGO TRAMITE PRIMERA VEZ").size().reset_index(name="Cantidad")
                 if "VALOR TOTAL A PAGAR" in df_f.columns:
                     resumen["Valor Total"] = df_f.groupby("ESTADO DE PAGO TRAMITE PRIMERA VEZ")["VALOR TOTAL A PAGAR"].apply(lambda x: pd.to_numeric(x, errors="coerce").sum()).values
                 st.dataframe(resumen, use_container_width=True)
-            st.dataframe(df_f, use_container_width=True)
+            if not ES_CONSULTA:
+                st.divider()
+                st.subheader("✅ Seleccionar items que se le pagarán al médico")
+                st.caption("Marca con ✅ los items que vas a pagar, luego dale a PAGADO o PENDIENTE.")
+                df_edit = df_f.copy()
+                cols_mostrar = ["_idx", "MES Y AÑO", "N TRAMITE", "NOMBRES DEL PACIENTE", "FECHA", "CODIGO PLANILLADO", "DESCRIPCION", "VALOR DE CODIGO", "VALOR TOTAL A PAGAR", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO MEDICO"]
+                cols_mostrar = [c for c in cols_mostrar if c in df_edit.columns]
+                df_edit = df_edit[cols_mostrar].copy()
+                df_edit.insert(0, "SELECCIONAR", False)
+                df_editado = st.data_editor(
+                    df_edit,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "SELECCIONAR": st.column_config.CheckboxColumn("✅ Seleccionar", help="Marca los que vas a pagar"),
+                        "ESTADO DE PAGO MEDICO": st.column_config.SelectboxColumn("Estado Pago Médico", options=["PAGADO", "PENDIENTE"]),
+                    },
+                    disabled=[c for c in df_edit.columns if c not in ["SELECCIONAR", "ESTADO DE PAGO MEDICO"]],
+                    key=f"editor_{medico_sel}_{estado_sel}_{pago_med_sel}_{seguro_sel}"
+                )
+                seleccionados = df_editado[df_editado["SELECCIONAR"] == True]
+                st.write(f"Seleccionados: **{len(seleccionados)}** | Valor Total a Pagar de seleccionados: **${pd.to_numeric(seleccionados['VALOR TOTAL A PAGAR'], errors='coerce').fillna(0).sum():,.2f}**" if len(seleccionados) > 0 and "VALOR TOTAL A PAGAR" in seleccionados.columns else f"Seleccionados: **{len(seleccionados)}**")
+                col_b1, col_b2, col_b3 = st.columns(3)
+                if col_b1.button("✅ Marcar seleccionados como PAGADO", type="primary"):
+                    if len(seleccionados) == 0:
+                        st.warning("No seleccionaste ningún item. Marca con ✅ primero.")
+                    else:
+                        idxs = seleccionados["_idx"].tolist()
+                        df.loc[idxs, "ESTADO DE PAGO MEDICO"] = "PAGADO"
+                        st.session_state.df = df
+                        guardar_datos(df)
+                        st.success(f"Actualizados a PAGADO: {len(idxs)} items")
+                        st.rerun()
+                if col_b2.button("⏳ Marcar seleccionados como PENDIENTE"):
+                    if len(seleccionados) == 0:
+                        st.warning("No seleccionaste ningún item.")
+                    else:
+                        idxs = seleccionados["_idx"].tolist()
+                        df.loc[idxs, "ESTADO DE PAGO MEDICO"] = "PENDIENTE"
+                        st.session_state.df = df
+                        guardar_datos(df)
+                        st.success(f"Actualizados a PENDIENTE: {len(idxs)} items")
+                        st.rerun()
+                if col_b3.button("✅ Marcar TODOS los filtrados como PAGADO"):
+                    idxs = df_f["_idx"].tolist()
+                    df.loc[idxs, "ESTADO DE PAGO MEDICO"] = "PAGADO"
+                    st.session_state.df = df
+                    guardar_datos(df)
+                    st.success(f"Actualizados a PAGADO: {len(idxs)} items filtrados")
+                    st.rerun()
+            else:
+                st.dataframe(df_f.drop(columns=["_idx"], errors="ignore"), use_container_width=True)
             nombre_archivo = f"honorarios_{medico_sel.replace(' ','_') if medico_sel!='TODOS' else 'todos'}.xlsx"
             st.download_button(
                 f"⬇️ DESCARGAR INFORME EN EXCEL - {medico_sel}",
-                descargar_informe_medico(df_f),
+                descargar_informe_medico(df_f.drop(columns=["_idx"], errors="ignore")),
                 nombre_archivo,
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary"
             )
-            st.caption("El Excel trae 4 hojas: 1. Detalle General  2. Resumen por Código  3. Pacientes por Trámite  4. Detalle Pacientes Trámite")
+            st.caption("El Excel trae 4 hojas: 1. Detalle General (incluye ESTADO DE PAGO MEDICO)  2. Resumen por Código  3. Pacientes por Trámite  4. Detalle Pacientes Trámite")
         else:
             st.warning("No hay registros con ese filtro.")
 
@@ -303,7 +404,7 @@ if not ES_CONSULTA:
             st.info("Sin datos.")
     with tab4:
         st.header("Importar Archivos - FORMATO FINAL")
-        st.info("Lee SIEMPRE la hoja FORMATO FINAL. Unifica nombres de médicos y si el registro ya existe, solo ACTUALIZA, NO duplica.")
+        st.info("Lee SIEMPRE la hoja FORMATO FINAL. Unifica nombres de médicos y si el registro ya existe, solo ACTUALIZA, NO duplica. Los nuevos quedan en PENDIENTE.")
         uploaded = st.file_uploader("Sube tu Excel", type=["xlsx","xls"], key="imp")
         if uploaded is not None:
             try:
@@ -319,8 +420,8 @@ if not ES_CONSULTA:
             df_new.columns = [str(c).strip().upper() for c in df_new.columns]
             st.write(f"Filas en bruto: {len(df_new)}")
             df_new = df_new[df_new["NOMBRES DEL PACIENTE"].notna() & (df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip() != "")]
-            # UNIFICAR MEDICOS ANTES DE CARGAR
             df_new = unificar_medicos(df_new)
+            df_new = asegurar_estado_pago_medico(df_new)
             st.write(f"Filas con paciente real: {len(df_new)}")
             df_new["LLAVE"] = (
                 df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip().str.upper() + "|" +
@@ -357,15 +458,16 @@ if not ES_CONSULTA:
                         df_ex = df_ex.set_index("LLAVE")
                         df_act_i = df_act.set_index("LLAVE")
                         for col in df_act_i.columns:
-                            if col in df_ex.columns:
+                            if col in df_ex.columns and col != "ESTADO DE PAGO MEDICO":
                                 df_ex.loc[df_act_i.index, col] = df_act_i[col]
                         df_ex = df_ex.reset_index()
                     df_final = pd.concat([df_ex, df_nuevos], ignore_index=True)
                     nuevos, actualizados = len(df_nuevos), len(df_act)
                 df_final = unificar_medicos(df_final)
+                df_final = asegurar_estado_pago_medico(df_final)
                 st.session_state.df = df_final
                 guardar_datos(df_final)
-                st.success(f"Listo ✅ Nuevos: {nuevos} | Actualizados: {actualizados} | Total: {len(df_final)} | Médicos unificados: {df_final['NOMBRE DEL MEDICO'].nunique() if len(df_final)>0 else 0}")
+                st.success(f"Listo ✅ Nuevos: {nuevos} | Actualizados: {actualizados} | Total: {len(df_final)} | Médicos: {df_final['NOMBRE DEL MEDICO'].nunique() if len(df_final)>0 else 0}")
                 st.rerun()
     with tab5:
         st.header("Actualizar Estados por Excel")
@@ -393,10 +495,13 @@ if not ES_CONSULTA:
     with tab6:
         st.header("Gestión")
         med_n = df["NOMBRE DEL MEDICO"].nunique() if len(df) > 0 and "NOMBRE DEL MEDICO" in df.columns else 0
-        st.write(f"Total registros: **{len(df)}** | Médicos unificados: **{med_n}**")
+        st.write(f"Total registros: **{len(df)}** | Médicos: **{med_n}**")
+        if len(df) > 0 and "ESTADO DE PAGO MEDICO" in df.columns:
+            st.subheader("Resumen Estado Pago Médico - General")
+            st.dataframe(df.groupby("ESTADO DE PAGO MEDICO").agg(Cantidad=("ESTADO DE PAGO MEDICO","count"), Valor=("VALOR TOTAL A PAGAR", lambda x: pd.to_numeric(x, errors="coerce").sum())).reset_index(), use_container_width=True)
         st.divider()
         if len(df) > 0:
-            st.subheader("Resumen por Médico - Pagos (ya unificado)")
+            st.subheader("Resumen por Médico - Pagos")
             resumen_med = df.groupby("NOMBRE DEL MEDICO").agg(
                 Registros=("NOMBRES DEL PACIENTE","count"),
                 Valor_Total=("VALOR TOTAL A PAGAR", lambda x: pd.to_numeric(x, errors="coerce").sum())
@@ -404,12 +509,21 @@ if not ES_CONSULTA:
             st.dataframe(resumen_med, use_container_width=True)
             st.download_button("⬇️ Descargar Resumen por Médico", descargar_excel(resumen_med, "resumen.xlsx"), "resumen_por_medico.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         st.divider()
-        if st.button("🗑️ Borrar TODOS los honorarios y empezar de cero"):
-            st.session_state.df = pd.DataFrame()
-            if os.path.exists(ARCHIVO):
-                os.remove(ARCHIVO)
-            st.success("Borrado todo. Total: 0")
-            st.rerun()
+        st.subheader("⚠️ Zona peligrosa")
+        st.warning("Esto borra TODO. Haz un respaldo primero.")
+        st.download_button("⬇️ Descargar RESPALDO antes de borrar", descargar_excel(df, "respaldo.xlsx"), "respaldo_honorarios.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        confirmar = st.text_input("Para borrar escribe BORRAR aquí:")
+        if st.button("🗑️ Borrar TODOS los honorarios"):
+            if confirmar.strip().upper() != "BORRAR":
+                st.error("Escribe BORRAR para confirmar. No se borró nada.")
+            else:
+                st.session_state.df = pd.DataFrame()
+                if os.path.exists(ARCHIVO):
+                    os.remove(ARCHIVO)
+                if os.path.exists(ARCHIVO_DB):
+                    os.remove(ARCHIVO_DB)
+                st.success("Borrado todo. Total: 0")
+                st.rerun()
     with tab7:
         st.header("Verificación - Mes/Año")
         if len(df) == 0:
