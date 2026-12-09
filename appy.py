@@ -36,8 +36,8 @@ if not st.session_state.login:
 
 ES_CONSULTA = st.session_state.rol == "consulta"
 
+# ============ ARREGLO CLAVE: ASEGURAR COLUMNAS ============
 def normalizar_columnas(df):
-    # Arregla columnas que vienen de la DB: nombre_del_medico -> NOMBRE DEL MEDICO
     if len(df) == 0:
         return df
     nuevas = {}
@@ -46,6 +46,79 @@ def normalizar_columnas(df):
         nc = " ".join(nc.split())
         nuevas[c] = nc
     df = df.rename(columns=nuevas)
+    return df
+
+def asegurar_columnas(df):
+    # Si falta una columna importante, la crea para que NUNCA de KeyError
+    if len(df) == 0:
+        return df
+    # Mapa de nombres que pueden venir diferentes en la DB vieja
+    # Ej: VALOR TOTAL -> VALOR TOTAL A PAGAR, VALOR -> VALOR DE CODIGO, etc.
+    if "VALOR TOTAL A PAGAR" not in df.columns:
+        # Busca alguna columna que diga VALOR y TOTAL
+        candidato = None
+        for c in df.columns:
+            if "VALOR" in c and "TOTAL" in c:
+                candidato = c
+                break
+        if candidato is not None:
+            df["VALOR TOTAL A PAGAR"] = df[candidato]
+        elif "VALOR DE CODIGO" in df.columns:
+            df["VALOR TOTAL A PAGAR"] = df["VALOR DE CODIGO"]
+        else:
+            df["VALOR TOTAL A PAGAR"] = 0
+    if "VALOR DE CODIGO" not in df.columns:
+        df["VALOR DE CODIGO"] = df["VALOR TOTAL A PAGAR"] if "VALOR TOTAL A PAGAR" in df.columns else 0
+    if "VALOR OBJETADO" not in df.columns:
+        df["VALOR OBJETADO"] = 0
+    if "ESTADO DE PAGO TRAMITE PRIMERA VEZ" not in df.columns:
+        # Busca cualquier columna de ESTADO
+        candidato = None
+        for c in df.columns:
+            if "ESTADO" in c and "TRAMITE" in c:
+                candidato = c
+                break
+        if candidato is not None:
+            df["ESTADO DE PAGO TRAMITE PRIMERA VEZ"] = df[candidato]
+        else:
+            df["ESTADO DE PAGO TRAMITE PRIMERA VEZ"] = "PENDIENTE"
+    if "ESTADO DE PAGO DE OBJECION" not in df.columns:
+        df["ESTADO DE PAGO DE OBJECION"] = ""
+    if "N TRAMITE" not in df.columns:
+        df["N TRAMITE"] = ""
+    if "SEGURO" not in df.columns:
+        df["SEGURO"] = ""
+    if "MES Y AÑO" not in df.columns:
+        # Busca MES
+        candidato = None
+        for c in df.columns:
+            if "MES" in c:
+                candidato = c
+                break
+        df["MES Y AÑO"] = df[candidato] if candidato is not None else ""
+    if "ESPECIALIDAD" not in df.columns:
+        df["ESPECIALIDAD"] = ""
+    if "DESCRIPCION" not in df.columns:
+        df["DESCRIPCION"] = ""
+    if "CODIGO PLANILLADO" not in df.columns:
+        df["CODIGO PLANILLADO"] = ""
+    if "FECHA" not in df.columns:
+        df["FECHA"] = ""
+    if "NOMBRES DEL PACIENTE" not in df.columns:
+        # Busca PACIENTE
+        candidato = None
+        for c in df.columns:
+            if "PACIENTE" in c:
+                candidato = c
+                break
+        df["NOMBRES DEL PACIENTE"] = df[candidato] if candidato is not None else ""
+    if "NOMBRE DEL MEDICO" not in df.columns:
+        candidato = None
+        for c in df.columns:
+            if "MEDICO" in c:
+                candidato = c
+                break
+        df["NOMBRE DEL MEDICO"] = df[candidato] if candidato is not None else ""
     return df
 
 def quitar_tildes(texto):
@@ -99,13 +172,9 @@ def asegurar_estado_pago_medico(df):
     return df
 
 def crear_llave(df):
-    # Llave para NO duplicar nunca más
     if len(df) == 0:
         return df
-    cols = ["NOMBRES DEL PACIENTE", "FECHA", "CODIGO PLANILLADO", "NOMBRE DEL MEDICO", "VALOR DE CODIGO"]
-    for c in cols:
-        if c not in df.columns:
-            df[c] = ""
+    df = asegurar_columnas(df)
     df["LLAVE"] = (
         df["NOMBRES DEL PACIENTE"].astype(str).str.strip().str.upper() + "|" +
         df["FECHA"].astype(str).str.strip() + "|" +
@@ -119,7 +188,6 @@ def quitar_duplicados(df):
     if len(df) == 0:
         return df
     df = crear_llave(df)
-    antes = len(df)
     df = df.drop_duplicates(subset=["LLAVE"], keep="first")
     return df
 
@@ -146,7 +214,6 @@ def cargar_desde_db():
         return pd.DataFrame()
 
 def cargar_datos():
-    # CORREGIDO: NO suma DB + CSV, usa el que tenga más datos y quita duplicados
     df_db = cargar_desde_db()
     df_csv = pd.DataFrame()
     if os.path.exists(ARCHIVO):
@@ -154,17 +221,16 @@ def cargar_datos():
             df_csv = pd.read_csv(ARCHIVO)
         except:
             df_csv = pd.DataFrame()
-    # Elige el más grande, no los suma
     if len(df_db) >= len(df_csv):
         df = df_db
     else:
         df = df_csv
     if len(df) > 0:
         df = normalizar_columnas(df)
-        if "INDEX" in df.columns:
-            df = df.drop(columns=["INDEX"])
-        if "LEVEL 0" in df.columns:
-            df = df.drop(columns=["LEVEL 0"])
+        for col_basura in ["INDEX", "LEVEL 0", "ID"]:
+            if col_basura in df.columns:
+                df = df.drop(columns=[col_basura])
+        df = asegurar_columnas(df)
         df = unificar_medicos(df)
         df = asegurar_estado_pago_medico(df)
         df = quitar_duplicados(df)
@@ -187,6 +253,11 @@ def descargar_excel(df, nombre):
     return output.getvalue()
 
 def descargar_informe_medico(df_f):
+    # BLINDADO: asegura columnas antes de usarlas
+    df_f = df_f.copy()
+    df_f = normalizar_columnas(df_f)
+    df_f = asegurar_columnas(df_f)
+    df_f = asegurar_estado_pago_medico(df_f)
     columnas_detalle = [
         "MES Y AÑO", "N TRAMITE", "NOMBRES DEL PACIENTE", "FECHA",
         "CODIGO PLANILLADO", "DESCRIPCION", "VALOR DE CODIGO",
@@ -203,24 +274,21 @@ def descargar_informe_medico(df_f):
         df_temp = df_f.copy()
         df_temp["VALOR DE CODIGO_NUM"] = pd.to_numeric(df_temp["VALOR DE CODIGO"], errors="coerce").fillna(0)
         df_temp["VALOR TOTAL A PAGAR_NUM"] = pd.to_numeric(df_temp["VALOR TOTAL A PAGAR"], errors="coerce").fillna(0)
-        df_temp["VALOR OBJETADO_NUM"] = pd.to_numeric(df_temp["VALOR OBJETADO"], errors="coerce").fillna(0) if "VALOR OBJETADO" in df_temp.columns else 0
-        df_resumen = df_temp.groupby(
-            ["CODIGO PLANILLADO", "DESCRIPCION", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO MEDICO"],
-            dropna=False
-        ).agg(
+        df_temp["VALOR OBJETADO_NUM"] = pd.to_numeric(df_temp["VALOR OBJETADO"], errors="coerce").fillna(0)
+        cols_group = [c for c in ["CODIGO PLANILLADO", "DESCRIPCION", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO MEDICO"] if c in df_temp.columns]
+        df_resumen = df_temp.groupby(cols_group, dropna=False).agg(
             Cantidad=("CODIGO PLANILLADO", "count"),
             Valor_Codigo_Total=("VALOR DE CODIGO_NUM", "sum"),
             Valor_Objetado_Total=("VALOR OBJETADO_NUM", "sum"),
             VALOR_TOTAL_A_PAGAR=("VALOR TOTAL A PAGAR_NUM", "sum")
         ).reset_index().sort_values("VALOR_TOTAL_A_PAGAR", ascending=False)
-        total_row = pd.DataFrame([{
-            "CODIGO PLANILLADO": "TOTAL GENERAL", "DESCRIPCION": "",
-            "ESTADO DE PAGO TRAMITE PRIMERA VEZ": "", "ESTADO DE PAGO DE OBJECION": "", "ESTADO DE PAGO MEDICO": "",
-            "Cantidad": df_resumen["Cantidad"].sum(),
-            "Valor_Codigo_Total": df_resumen["Valor_Codigo_Total"].sum(),
-            "Valor_Objetado_Total": df_resumen["Valor_Objetado_Total"].sum(),
-            "VALOR_TOTAL_A_PAGAR": df_resumen["VALOR_TOTAL_A_PAGAR"].sum()
-        }])
+        total_dict = {c: "" for c in cols_group}
+        total_dict["CODIGO PLANILLADO"] = "TOTAL GENERAL"
+        total_dict["Cantidad"] = df_resumen["Cantidad"].sum()
+        total_dict["Valor_Codigo_Total"] = df_resumen["Valor_Codigo_Total"].sum()
+        total_dict["Valor_Objetado_Total"] = df_resumen["Valor_Objetado_Total"].sum()
+        total_dict["VALOR_TOTAL_A_PAGAR"] = df_resumen["VALOR_TOTAL_A_PAGAR"].sum()
+        total_row = pd.DataFrame([total_dict])
         df_resumen = pd.concat([df_resumen, total_row], ignore_index=True)
     df_tramite = pd.DataFrame()
     df_pacientes_tramite = pd.DataFrame()
@@ -229,11 +297,8 @@ def descargar_informe_medico(df_f):
         df_t["VALOR TOTAL A PAGAR_NUM"] = pd.to_numeric(df_t["VALOR TOTAL A PAGAR"], errors="coerce").fillna(0)
         df_t["VALOR DE CODIGO_NUM"] = pd.to_numeric(df_t["VALOR DE CODIGO"], errors="coerce").fillna(0)
         df_t["N TRAMITE"] = df_t["N TRAMITE"].astype(str)
-        df_tramite_resumen = df_t.groupby(
-            ["N TRAMITE", "MES Y AÑO", "SEGURO", "NOMBRE DEL MEDICO",
-             "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO MEDICO"],
-            dropna=False
-        ).agg(
+        cols_group2 = [c for c in ["N TRAMITE", "MES Y AÑO", "SEGURO", "NOMBRE DEL MEDICO", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO MEDICO"] if c in df_t.columns]
+        df_tramite_resumen = df_t.groupby(cols_group2, dropna=False).agg(
             Cantidad_Registros=("NOMBRES DEL PACIENTE", "count"),
             Cantidad_Pacientes_Distintos=("NOMBRES DEL PACIENTE", "nunique"),
             VALOR_TOTAL_A_PAGAR=("VALOR TOTAL A PAGAR_NUM", "sum"),
@@ -273,6 +338,7 @@ if "df" not in st.session_state:
 df = st.session_state.df
 if len(df) > 0:
     df = normalizar_columnas(df)
+    df = asegurar_columnas(df)
     df = unificar_medicos(df)
     df = asegurar_estado_pago_medico(df)
     df = quitar_duplicados(df)
@@ -344,11 +410,11 @@ with tab2:
             df_f = df_f[df_f["ESTADO DE PAGO MEDICO"] == pago_med_sel]
         if seguro_sel != "TODOS" and "SEGURO" in df_f.columns:
             df_f = df_f[df_f["SEGURO"] == seguro_sel]
-        if buscar:
+        if buscar and "NOMBRES DEL PACIENTE" in df_f.columns:
             df_f = df_f[
                 df_f["NOMBRES DEL PACIENTE"].astype(str).str.contains(buscar, case=False, na=False) |
                 df_f["N TRAMITE"].astype(str).str.contains(buscar, case=False, na=False)
-            ] if "NOMBRES DEL PACIENTE" in df_f.columns else df_f
+            ]
         if len(df_f) > 0:
             valor_codigo = pd.to_numeric(df_f["VALOR DE CODIGO"], errors="coerce").fillna(0).sum() if "VALOR DE CODIGO" in df_f.columns else 0
             valor_pagar = pd.to_numeric(df_f["VALOR TOTAL A PAGAR"], errors="coerce").fillna(0).sum() if "VALOR TOTAL A PAGAR" in df_f.columns else 0
@@ -432,7 +498,6 @@ with tab2:
 if not ES_CONSULTA:
     with tab3:
         st.header("Sin Médico Asignado")
-        # CORREGIDO: ya no se cae si falta la columna
         if len(df) > 0 and "NOMBRE DEL MEDICO" in df.columns:
             sin = df[df["NOMBRE DEL MEDICO"].isna() | (df["NOMBRE DEL MEDICO"].astype(str).str.strip() == "") | (df["NOMBRE DEL MEDICO"].astype(str) == "nan")]
             st.write(f"Registros sin médico: {len(sin)}")
@@ -457,6 +522,7 @@ if not ES_CONSULTA:
                 st.error(f"No se encontró FORMATO FINAL: {e}")
                 st.stop()
             df_new = normalizar_columnas(df_new)
+            df_new = asegurar_columnas(df_new)
             st.write(f"Filas en bruto: {len(df_new)}")
             df_new = df_new[df_new["NOMBRES DEL PACIENTE"].notna() & (df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip() != "")]
             df_new = unificar_medicos(df_new)
@@ -519,7 +585,9 @@ if not ES_CONSULTA:
         st.header("Gestión")
         med_n = df["NOMBRE DEL MEDICO"].nunique() if len(df) > 0 and "NOMBRE DEL MEDICO" in df.columns else 0
         st.write(f"Total registros: **{len(df)}** | Médicos: **{med_n}**")
-        st.info("Si ves 336644 es porque está duplicado. Dale a Limpiar duplicados y vuelve al número real.")
+        st.info("Columnas que tiene tu base ahora:")
+        if len(df) > 0:
+            st.write(", ".join(df.columns.tolist()))
         if st.button("🧹 LIMPIAR DUPLICADOS AHORA", type="primary"):
             antes = len(df)
             df_limpio = quitar_duplicados(df)
