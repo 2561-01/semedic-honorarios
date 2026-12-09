@@ -29,7 +29,6 @@ if not st.session_state.login:
             st.rerun()
         else:
             st.error("Usuario o clave incorrecta")
-    st.info("Admin: admin / semedic2026  |  Consulta: consulta / consulta2026")
     st.stop()
 
 ES_CONSULTA = st.session_state.rol == "consulta"
@@ -93,7 +92,6 @@ def descargar_informe_medico(df_f):
         df_t = df_f.copy()
         df_t["VALOR TOTAL A PAGAR_NUM"] = pd.to_numeric(df_t["VALOR TOTAL A PAGAR"], errors="coerce").fillna(0)
         df_t["VALOR DE CODIGO_NUM"] = pd.to_numeric(df_t["VALOR DE CODIGO"], errors="coerce").fillna(0)
-        # Convertir a texto para que no falle por mezcla de números y letras en N TRAMITE
         df_t["N TRAMITE"] = df_t["N TRAMITE"].astype(str)
         df_tramite_resumen = df_t.groupby(
             ["N TRAMITE", "MES Y AÑO", "SEGURO", "NOMBRE DEL MEDICO",
@@ -141,7 +139,6 @@ if len(df) > 0:
     df.columns = [str(c).strip().upper() for c in df.columns]
     st.session_state.df = df
 
-# ============ SIDEBAR SEGUN ROL ============
 st.sidebar.title("SEMEDIC")
 st.sidebar.write(f"Usuario: **{st.session_state.usuario}** ({st.session_state.rol})")
 if not ES_CONSULTA:
@@ -149,16 +146,14 @@ if not ES_CONSULTA:
     if len(df) > 0 and "VALOR DE CODIGO" in df.columns:
         st.sidebar.metric("Valor total", f"${pd.to_numeric(df['VALOR DE CODIGO'], errors='coerce').sum():,.2f}")
 else:
-    st.sidebar.info("Modo Consulta: Solo buscar y descargar. No puedes ver archivos cargados ni gestión.")
+    st.sidebar.info("Modo Consulta: Solo buscar y descargar.")
 if st.sidebar.button("Cerrar sesión"):
     st.session_state.login = False
     st.session_state.rol = None
     st.session_state.usuario = None
     st.rerun()
 
-# ============ TABS SEGUN ROL ============
 if ES_CONSULTA:
-    # CONSULTA SOLO VE ESTO
     tab2, = st.tabs(["Honorarios Médicos"])
     tab1 = tab3 = tab4 = tab5 = tab6 = tab7 = None
 else:
@@ -168,7 +163,6 @@ else:
         "Gestión", "Verificación - Mes/Año"
     ])
 
-# ============ 1. DIRECTORIO - SOLO ADMIN ============
 if not ES_CONSULTA:
     with tab1:
         st.header("Directorio Médico")
@@ -180,11 +174,10 @@ if not ES_CONSULTA:
         else:
             st.info("Sin datos.")
 
-# ============ 2. HONORARIOS - TODOS LO VEN ============
 with tab2:
     st.header("Honorarios Médicos")
     if ES_CONSULTA:
-        st.info("Busca por médico y descarga el informe. No puedes modificar ni ver archivos cargados.")
+        st.info("Busca por médico y descarga el informe.")
     if len(df) == 0:
         st.info("Sin registros. Importa en FORMATO FINAL.")
     else:
@@ -232,11 +225,10 @@ with tab2:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary"
             )
-            st.caption("El Excel trae 4 hojas: 1. Detalle General  2. Resumen por Código (2 estados + Valor Total a Pagar)  3. Pacientes por Trámite  4. Detalle Pacientes Trámite")
+            st.caption("El Excel trae 4 hojas: 1. Detalle General  2. Resumen por Código  3. Pacientes por Trámite  4. Detalle Pacientes Trámite")
         else:
             st.warning("No hay registros con ese filtro.")
 
-# ============ TODO LO DE ABAJO SOLO ADMIN ============
 if not ES_CONSULTA:
     with tab3:
         st.header("Sin Médico Asignado")
@@ -248,7 +240,6 @@ if not ES_CONSULTA:
                 st.download_button("⬇️ Descargar Sin Médico en Excel", descargar_excel(sin, "sin_medico.xlsx"), "sin_medico.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         else:
             st.info("Sin datos.")
-
     with tab4:
         st.header("Importar Archivos - FORMATO FINAL")
         st.info("Lee SIEMPRE la hoja FORMATO FINAL. Si el registro ya existe, solo ACTUALIZA, NO duplica.")
@@ -312,7 +303,6 @@ if not ES_CONSULTA:
                 guardar_datos(df_final)
                 st.success(f"Listo ✅ Nuevos: {nuevos} | Actualizados: {actualizados} | Total: {len(df_final)}")
                 st.rerun()
-
     with tab5:
         st.header("Actualizar Estados por Excel")
         st.info("Sube Excel con N TRAMITE + ESTADO. Solo actualiza, no duplica.")
@@ -336,7 +326,6 @@ if not ES_CONSULTA:
                             st.error("Necesito columnas N TRAMITE y ESTADO DE PAGO en tu Excel de estados")
             except Exception as e:
                 st.error(str(e))
-
     with tab6:
         st.header("Gestión")
         med_n = df["NOMBRE DEL MEDICO"].nunique() if len(df) > 0 and "NOMBRE DEL MEDICO" in df.columns else 0
@@ -357,7 +346,6 @@ if not ES_CONSULTA:
                 os.remove(ARCHIVO)
             st.success("Borrado todo. Total: 0")
             st.rerun()
-
     with tab7:
         st.header("Verificación - Mes/Año")
         if len(df) == 0:
