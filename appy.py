@@ -39,11 +39,93 @@ def descargar_excel(df, nombre):
         df.to_excel(writer, index=False, sheet_name="Honorarios")
     return output.getvalue()
 
+def descargar_informe_medico(df_f):
+    # ===== HOJA 1: Detalle General - solo columnas necesarias =====
+    columnas_detalle = [
+        "MES Y AÑO", "N TRAMITE", "NOMBRES DEL PACIENTE", "FECHA",
+        "CODIGO PLANILLADO", "DESCRIPCION", "VALOR DE CODIGO",
+        "VALOR OBJETADO", "VALOR TOTAL A PAGAR",
+        "SEGURO", "NOMBRE DEL MEDICO", "ESPECIALIDAD",
+        "ESTADO DE PAGO TRAMITE PRIMERA VEZ",
+        "ESTADO DE PAGO DE OBJECION"
+    ]
+    columnas_detalle = [c for c in columnas_detalle if c in df_f.columns]
+    df_detalle = df_f[columnas_detalle].copy()
+
+    # ===== HOJA 2: Resumen por Código + 2 estados + Valor Total a Pagar =====
+    df_resumen = pd.DataFrame()
+    if "CODIGO PLANILLADO" in df_f.columns:
+        df_temp = df_f.copy()
+        df_temp["VALOR DE CODIGO_NUM"] = pd.to_numeric(df_temp["VALOR DE CODIGO"], errors="coerce").fillna(0)
+        df_temp["VALOR TOTAL A PAGAR_NUM"] = pd.to_numeric(df_temp["VALOR TOTAL A PAGAR"], errors="coerce").fillna(0)
+        df_temp["VALOR OBJETADO_NUM"] = pd.to_numeric(df_temp["VALOR OBJETADO"], errors="coerce").fillna(0) if "VALOR OBJETADO" in df_temp.columns else 0
+        df_resumen = df_temp.groupby(
+            ["CODIGO PLANILLADO", "DESCRIPCION", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION"],
+            dropna=False
+        ).agg(
+            Cantidad=("CODIGO PLANILLADO", "count"),
+            Valor_Codigo_Total=("VALOR DE CODIGO_NUM", "sum"),
+            Valor_Objetado_Total=("VALOR OBJETADO_NUM", "sum"),
+            VALOR_TOTAL_A_PAGAR=("VALOR TOTAL A PAGAR_NUM", "sum")
+        ).reset_index().sort_values("VALOR_TOTAL_A_PAGAR", ascending=False)
+        total_row = pd.DataFrame([{
+            "CODIGO PLANILLADO": "TOTAL GENERAL", "DESCRIPCION": "",
+            "ESTADO DE PAGO TRAMITE PRIMERA VEZ": "", "ESTADO DE PAGO DE OBJECION": "",
+            "Cantidad": df_resumen["Cantidad"].sum(),
+            "Valor_Codigo_Total": df_resumen["Valor_Codigo_Total"].sum(),
+            "Valor_Objetado_Total": df_resumen["Valor_Objetado_Total"].sum(),
+            "VALOR_TOTAL_A_PAGAR": df_resumen["VALOR_TOTAL_A_PAGAR"].sum()
+        }])
+        df_resumen = pd.concat([df_resumen, total_row], ignore_index=True)
+
+    # ===== HOJA 3 y 4: Pacientes por Trámite =====
+    df_tramite = pd.DataFrame()
+    df_pacientes_tramite = pd.DataFrame()
+    if "N TRAMITE" in df_f.columns:
+        df_t = df_f.copy()
+        df_t["VALOR TOTAL A PAGAR_NUM"] = pd.to_numeric(df_t["VALOR TOTAL A PAGAR"], errors="coerce").fillna(0)
+        df_t["VALOR DE CODIGO_NUM"] = pd.to_numeric(df_t["VALOR DE CODIGO"], errors="coerce").fillna(0)
+        df_tramite_resumen = df_t.groupby(
+            ["N TRAMITE", "MES Y AÑO", "SEGURO", "NOMBRE DEL MEDICO",
+             "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION"],
+            dropna=False
+        ).agg(
+            Cantidad_Registros=("NOMBRES DEL PACIENTE", "count"),
+            Cantidad_Pacientes_Distintos=("NOMBRES DEL PACIENTE", "nunique"),
+            VALOR_TOTAL_A_PAGAR=("VALOR TOTAL A PAGAR_NUM", "sum"),
+            Valor_Codigo_Total=("VALOR DE CODIGO_NUM", "sum")
+        ).reset_index().sort_values(["N TRAMITE"], ascending=True)
+        lista_pacientes = df_t.groupby("N TRAMITE")["NOMBRES DEL PACIENTE"].apply(
+            lambda x: " ; ".join(sorted([str(v) for v in x.dropna().unique()]))
+        ).reset_index().rename(columns={"NOMBRES DEL PACIENTE": "PACIENTES EN EL TRAMITE"})
+        df_tramite = pd.merge(df_tramite_resumen, lista_pacientes, on="N TRAMITE", how="left")
+        columnas_pacientes = [
+            "N TRAMITE", "MES Y AÑO", "NOMBRES DEL PACIENTE", "FECHA",
+            "CODIGO PLANILLADO", "DESCRIPCION", "VALOR TOTAL A PAGAR",
+            "NOMBRE DEL MEDICO", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION"
+        ]
+        columnas_pacientes = [c for c in columnas_pacientes if c in df_f.columns]
+        df_pacientes_tramite = df_f[columnas_pacientes].copy().sort_values(["N TRAMITE", "NOMBRES DEL PACIENTE"])
+
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df_detalle.to_excel(writer, index=False, sheet_name="Detalle General")
+        if len(df_resumen) > 0:
+            df_resumen.to_excel(writer, index=False, sheet_name="Resumen por Codigo")
+        if len(df_tramite) > 0:
+            df_tramite.to_excel(writer, index=False, sheet_name="Pacientes por Tramite")
+        if len(df_pacientes_tramite) > 0:
+            df_pacientes_tramite.to_excel(writer, index=False, sheet_name="Detalle Pacientes Tramite")
+        for hoja in writer.sheets:
+            ws = writer.sheets[hoja]
+            for col in ws.columns:
+                max_len = max(len(str(c.value)) if c.value else 0 for c in col)
+                ws.column_dimensions[col[0].column_letter].width = min(max_len + 2, 50)
+    return output.getvalue()
+
 if "df" not in st.session_state:
     st.session_state.df = cargar_datos()
 df = st.session_state.df
-
-# Normalizar columnas para que siempre funcione
 if len(df) > 0:
     df.columns = [str(c).strip().upper() for c in df.columns]
     st.session_state.df = df
@@ -52,8 +134,7 @@ if len(df) > 0:
 st.sidebar.title("SEMEDIC")
 st.sidebar.write(f"Total registros: **{len(df)}**")
 if len(df) > 0 and "VALOR DE CODIGO" in df.columns:
-    total_val = pd.to_numeric(df["VALOR DE CODIGO"], errors="coerce").sum()
-    st.sidebar.metric("Valor total", f"${total_val:,.2f}")
+    st.sidebar.metric("Valor total", f"${pd.to_numeric(df['VALOR DE CODIGO'], errors='coerce').sum():,.2f}")
 if st.sidebar.button("Cerrar sesión"):
     st.session_state.login = False
     st.rerun()
@@ -71,12 +152,11 @@ with tab1:
         d = df[["NOMBRE DEL MEDICO","ESPECIALIDAD"]].drop_duplicates().sort_values("NOMBRE DEL MEDICO")
         st.dataframe(d, use_container_width=True)
         st.write(f"Médicos: {len(d)}")
-        # Descargar directorio
         st.download_button("⬇️ Descargar Directorio en Excel", descargar_excel(d, "directorio.xlsx"), "directorio_medico.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     else:
         st.info("Sin datos.")
 
-# ============ 2. HONORARIOS - ESTA ES LA QUE TENIAS ============
+# ============ 2. HONORARIOS ============
 with tab2:
     st.header("Honorarios Médicos")
     if len(df) == 0:
@@ -90,7 +170,6 @@ with tab2:
         lista_seguros = ["TODOS"] + sorted(df["SEGURO"].dropna().unique().tolist()) if "SEGURO" in df.columns else ["TODOS"]
         seguro_sel = c3.selectbox("Seguro", lista_seguros)
         buscar = c4.text_input("Buscar Paciente / Trámite")
-
         df_f = df.copy()
         if medico_sel != "TODOS":
             df_f = df_f[df_f["NOMBRE DEL MEDICO"] == medico_sel]
@@ -103,8 +182,6 @@ with tab2:
                 df_f["NOMBRES DEL PACIENTE"].astype(str).str.contains(buscar, case=False, na=False) |
                 df_f["N TRAMITE"].astype(str).str.contains(buscar, case=False, na=False)
             ]
-
-        # --- RESUMEN PAGO DEL MEDICO (como lo tenías) ---
         if len(df_f) > 0:
             valor_codigo = pd.to_numeric(df_f["VALOR DE CODIGO"], errors="coerce").fillna(0).sum() if "VALOR DE CODIGO" in df_f.columns else 0
             valor_pagar = pd.to_numeric(df_f["VALOR TOTAL A PAGAR"], errors="coerce").fillna(0).sum() if "VALOR TOTAL A PAGAR" in df_f.columns else 0
@@ -114,25 +191,22 @@ with tab2:
             m2.metric("Valor de Código", f"${valor_codigo:,.2f}")
             m3.metric("Valor Total a Pagar Médico", f"${valor_pagar:,.2f}")
             m4.metric("Valor Objetado", f"${valor_objetado:,.2f}")
-
             if "ESTADO DE PAGO TRAMITE PRIMERA VEZ" in df_f.columns:
                 st.subheader("Resumen por Estado de Trámite")
                 resumen = df_f.groupby("ESTADO DE PAGO TRAMITE PRIMERA VEZ").size().reset_index(name="Cantidad")
                 if "VALOR TOTAL A PAGAR" in df_f.columns:
                     resumen["Valor Total"] = df_f.groupby("ESTADO DE PAGO TRAMITE PRIMERA VEZ")["VALOR TOTAL A PAGAR"].apply(lambda x: pd.to_numeric(x, errors="coerce").sum()).values
                 st.dataframe(resumen, use_container_width=True)
-
             st.dataframe(df_f, use_container_width=True)
-
-            # --- DESCARGAR EXCEL FILTRADO POR MEDICO (lo que me pides) ---
             nombre_archivo = f"honorarios_{medico_sel.replace(' ','_') if medico_sel!='TODOS' else 'todos'}.xlsx"
             st.download_button(
                 f"⬇️ DESCARGAR INFORME EN EXCEL - {medico_sel}",
-                descargar_excel(df_f, nombre_archivo),
+                descargar_informe_medico(df_f),
                 nombre_archivo,
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary"
             )
+            st.caption("El Excel trae 4 hojas: 1. Detalle General  2. Resumen por Código (2 estados + Valor Total a Pagar)  3. Pacientes por Trámite  4. Detalle Pacientes Trámite")
         else:
             st.warning("No hay registros con ese filtro.")
 
@@ -148,7 +222,7 @@ with tab3:
     else:
         st.info("Sin datos.")
 
-# ============ 4. IMPORTAR - FORMATO FINAL ARREGLADO ============
+# ============ 4. IMPORTAR - FORMATO FINAL - SIN DUPLICAR, SOLO ACTUALIZA ============
 with tab4:
     st.header("Importar Archivos - FORMATO FINAL")
     st.info("Lee SIEMPRE la hoja FORMATO FINAL. Si el registro ya existe, solo ACTUALIZA, NO duplica.")
@@ -216,7 +290,7 @@ with tab4:
 # ============ 5. ACTUALIZAR ESTADOS ============
 with tab5:
     st.header("Actualizar Estados por Excel")
-    st.info("Sube Excel con N TRAMITE o PACIENTE + ESTADO. Solo actualiza, no duplica.")
+    st.info("Sube Excel con N TRAMITE + ESTADO. Solo actualiza, no duplica.")
     up2 = st.file_uploader("Excel de estados", type=["xlsx","csv"], key="est")
     if up2 is not None:
         try:
@@ -225,7 +299,6 @@ with tab5:
             st.dataframe(df_est.head())
             if st.button("Actualizar estados"):
                 if len(df) > 0:
-                    # Intenta por LLAVE o por N TRAMITE + PACIENTE
                     col_estado = [c for c in df_est.columns if "ESTADO" in c]
                     if col_estado and "N TRAMITE" in df_est.columns and "N TRAMITE" in df.columns:
                         mapa = dict(zip(df_est["N TRAMITE"].astype(str), df_est[col_estado[0]].astype(str)))
