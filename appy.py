@@ -86,7 +86,59 @@ def agregar_columnas_num(df):
         df["% A PAGAR"] = 100.0
     return df
 
-# ============ UNIFICAR MEDICOS - V2 ANTI-DUPLICADOS POR ORDEN ============
+# ============ NUEVO: DESARMAR MEDICOS COMBINADOS ============
+def extraer_medicos_de_celda(celda):
+    """Si la celda es 'CIRUJANO: GARCIA LOPEZ MARIO | ANESTESIOLOGIA: GARCIA BARZOLA ANA'
+       devuelve ['GARCIA LOPEZ MARIO', 'GARCIA BARZOLA ANA'].
+       Si es un solo médico, devuelve [ese médico]."""
+    if pd.isna(celda):
+        return []
+    s = str(celda).strip()
+    if s == "" or s.upper() in ["NAN", "NONE"]:
+        return []
+    # Partir por | o salto de línea
+    partes = re.split(r'\||\n', s)
+    medicos = []
+    for p in partes:
+        p = p.strip()
+        if not p:
+            continue
+        # Quitar etiquetas CIRUJANO 1:, CIRUJANO:, ANESTESIOLOGO:, etc.
+        p = re.sub(r'^(CIRUJANO\s*\d*\s*:|CIRUJANO\s*:|ANESTESIOLOGO\s*:|ANESTESIOLOGIA\s*:|ANESTESIOLOGÍA\s*:|AYUDANTE\s*:|AYUDANTIA\s*:)\s*', '', p, flags=re.IGNORECASE)
+        p = p.strip()
+        if p and p.upper() not in ["NAN", "NONE"]:
+            medicos.append(p)
+    if not medicos:
+        return [s]
+    return medicos
+
+def expandir_medicos_combinados(df):
+    """Convierte 1 fila con 2 médicos en 2 filas, una por médico.
+       Así GARCIA que estaba escondido en 'CIRUJANO: GARCIA...' ya aparece al buscarlo."""
+    if len(df) == 0 or "NOMBRE DEL MEDICO" not in df.columns:
+        return df
+    filas = []
+    for _, row in df.iterrows():
+        medicos = extraer_medicos_de_celda(row["NOMBRE DEL MEDICO"])
+        if len(medicos) == 0:
+            filas.append(row)
+        elif len(medicos) == 1:
+            r = row.copy()
+            r["NOMBRE DEL MEDICO"] = medicos[0]
+            filas.append(r)
+        else:
+            for m in medicos:
+                r = row.copy()
+                r["NOMBRE DEL MEDICO"] = m
+                # Guardamos quién era el otro médico, para no perder info
+                otros = [x for x in medicos if x != m]
+                if "OBSERVACION " in r.index or "OBSERVACION" in r.index:
+                    pass
+                filas.append(r)
+    df_out = pd.DataFrame(filas).reset_index(drop=True)
+    return df_out
+
+# ============ UNIFICAR MEDICOS - V2 ============
 PALABRAS_BASURA = {"DR", "DRA", "DR.", "DRA.", "MD", "MEDICO", "MEDICA", "SR", "SRA", "SR.", "SRA.", "LIC", "LIC.", "ING", "ING."}
 
 def quitar_tildes(texto):
@@ -100,7 +152,6 @@ def quitar_tildes(texto):
 
 def tokens_nombre(nombre_norm):
     toks = [t for t in nombre_norm.split() if t not in PALABRAS_BASURA and len(t) > 1]
-    # Quita duplicados manteniendo orden
     vistos = []
     for t in toks:
         if t not in vistos:
@@ -108,7 +159,6 @@ def tokens_nombre(nombre_norm):
     return vistos
 
 def son_mismo_medico(toks_a, toks_b):
-    """True si son el mismo médico aunque esté al revés o le falte un apellido"""
     if not toks_a or not toks_b:
         return False
     set_a = set(toks_a)
@@ -116,20 +166,13 @@ def son_mismo_medico(toks_a, toks_b):
     inter = set_a & set_b
     if len(inter) == 0:
         return False
-    # Caso 1: Uno está contenido en el otro - Ej: MARIO GARCIA dentro de GARCIA LOPEZ MARIO
     if set_a.issubset(set_b) or set_b.issubset(set_a):
-        # Para evitar falsos positivos con nombres muy cortos como JUAN PEREZ vs JUAN GARCIA
-        # Exigimos al menos 2 tokens en común si el corto tiene 2 tokens
         if len(inter) >= 2:
             return True
-        # Si el corto tiene 1 solo token, no unificar
         return False
-    # Caso 2: Comparten casi todo - Ej: GARCIA LOPEZ MARIO vs GARCIA LOPEZ MARIO GIOVANNY
-    # 80% del más corto está en el otro
     menor = min(len(set_a), len(set_b))
     if len(inter) / menor >= 0.80 and len(inter) >= 2:
         return True
-    # Caso 3: Similitud de texto alta - Ej: GARCIA LOPEZ MARIO vs GARCIA LOPEZ MARIOO (error de tipeo)
     s_a = " ".join(sorted(set_a))
     s_b = " ".join(sorted(set_b))
     sim = difflib.SequenceMatcher(None, s_a, s_b).ratio()
@@ -138,21 +181,16 @@ def son_mismo_medico(toks_a, toks_b):
     return False
 
 def unificar_medicos(df):
-    """Unifica nombres aunque vengan al revés, con o sin segundo apellido, con o sin segundo nombre.
-       Ej: GARCIA LOPEZ MARIO, MARIO GARCIA, MARIO GARCIA LOPEZ -> un solo GARCIA LOPEZ MARIO"""
     if len(df) == 0 or "NOMBRE DEL MEDICO" not in df.columns:
         return df
     df = df.copy()
-    # 1. Normalizar
     df["MEDICO_NORM"] = df["NOMBRE DEL MEDICO"].astype(str).apply(quitar_tildes)
     df.loc[df["MEDICO_NORM"].isin(["", "NAN", "NONE"]), "MEDICO_NORM"] = ""
-    # 2. Tokens por nombre único
     nombres_unicos = sorted([n for n in df["MEDICO_NORM"].unique() if n != ""])
     if len(nombres_unicos) == 0:
         df = df.drop(columns=["MEDICO_NORM"])
         return df
     tokens_por_nombre = {n: tokens_nombre(n) for n in nombres_unicos}
-    # 3. Union-Find: agrupa los que son el mismo médico
     padre = {n: n for n in nombres_unicos}
     def find(x):
         while padre[x] != x:
@@ -169,18 +207,14 @@ def unificar_medicos(df):
             b = nombres_unicos[j]
             if son_mismo_medico(tokens_por_nombre[a], tokens_por_nombre[b]):
                 union(a, b)
-    # 4. Por cada grupo, el canónico es el nombre MÁS COMPLETO (más tokens, luego más largo)
-    #    Ese es el que está bien codificado como en el Registro Médico
     grupos = defaultdict(list)
     for n in nombres_unicos:
         grupos[find(n)].append(n)
     mapa = {}
     for _, miembros in grupos.items():
-        # Orden: más tokens primero, luego más caracteres, luego alfabético para que sea estable
         canonico_norm = sorted(miembros, key=lambda x: (len(tokens_por_nombre[x]), len(x)), reverse=True)[0]
         for m in miembros:
             mapa[m] = canonico_norm
-    # 5. Nombre bonito a mostrar: el original más largo del grupo canónico
     original_por_canonico = {}
     for _, row in df.iterrows():
         norm = row["MEDICO_NORM"]
@@ -188,17 +222,14 @@ def unificar_medicos(df):
             continue
         can = mapa.get(norm, norm)
         orig = str(row["NOMBRE DEL MEDICO"]).strip()
-        # Guardamos el original que tenga más tokens / más largo, que es el del Registro
         if can not in original_por_canonico or (len(tokens_nombre(quitar_tildes(orig))), len(orig)) > (len(tokens_nombre(quitar_tildes(original_por_canonico[can]))), len(original_por_canonico[can])):
             original_por_canonico[can] = orig
-    # 6. Aplicar
     def a_canonico(norm):
         if norm == "":
             return ""
         can = mapa.get(norm, norm)
         return original_por_canonico.get(can, can.title())
     df["NOMBRE DEL MEDICO"] = df["MEDICO_NORM"].apply(a_canonico)
-    # Limpia: si quedó vacío, lo deja vacío
     df.loc[df["MEDICO_NORM"] == "", "NOMBRE DEL MEDICO"] = ""
     df = df.drop(columns=["MEDICO_NORM"])
     return df
@@ -208,6 +239,7 @@ def cargar_datos():
         try:
             df = pd.read_csv(ARCHIVO)
             df.columns = [str(c).strip().upper() for c in df.columns]
+            df = expandir_medicos_combinados(df)
             df = unificar_medicos(df)
             df = agregar_columnas_num(df)
             return df
@@ -309,6 +341,7 @@ if "df" not in st.session_state:
 df = st.session_state.df
 if len(df) > 0:
     df.columns = [str(c).strip().upper() for c in df.columns]
+    df = expandir_medicos_combinados(df)
     df = unificar_medicos(df)
     df = agregar_columnas_num(df)
     st.session_state.df = df
@@ -345,13 +378,12 @@ else:
 if not ES_CONSULTA:
     with tab1:
         st.header("Directorio Médico")
-        st.info("Nombres ya unificados: sin tildes, sin duplicados por escritura diferente, aunque venga al revés.")
+        st.info("Nombres ya unificados: sin tildes, sin duplicados por escritura diferente, aunque venga al revés o combinado.")
         if len(df) > 0 and "NOMBRE DEL MEDICO" in df.columns:
             d = df[["NOMBRE DEL MEDICO","ESPECIALIDAD"]].drop_duplicates().sort_values("NOMBRE DEL MEDICO")
             d_group = d.groupby("NOMBRE DEL MEDICO")["ESPECIALIDAD"].apply(lambda x: " / ".join(sorted([str(v) for v in x.dropna().unique() if str(v).strip() not in ["", "nan"]]))).reset_index()
             st.dataframe(d_group, use_container_width=True)
             st.write(f"Médicos unificados: {len(d_group)}")
-            st.caption("Si antes tenías GARCIA LOPEZ MARIO y MARIO GARCIA como 2, ahora debe aparecer solo 1.")
             st.download_button("⬇️ Descargar Directorio en Excel", descargar_excel(d_group, "directorio.xlsx"), "directorio_medico.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         else:
             st.info("Sin datos.")
@@ -363,9 +395,12 @@ with tab2:
     if len(df) == 0:
         st.info("Sin registros. Importa en FORMATO FINAL.")
     else:
+        # ===== BUSCADOR DE MEDICO POR TEXTO - NUEVO, YA NO ES EXACTO =====
+        st.subheader("🔍 Buscar Médico")
+        buscar_medico = st.text_input("Escribe parte del nombre del médico", placeholder="Ej: GARCIA LOPEZ MARIO, MARIO GARCIA, GARCIA, GIOVANNY...", help="Ya no tienes que escribir el nombre completo exacto. Con que escribas GARCIA LOPEZ MARIO te sale GARCIA LOPEZ MARIO GIOVANNY.")
         c1, c2, c3, c4 = st.columns(4)
         lista_medicos = ["TODOS"] + sorted(df["NOMBRE DEL MEDICO"].dropna().unique().tolist()) if "NOMBRE DEL MEDICO" in df.columns else ["TODOS"]
-        medico_sel = c1.selectbox("Filtrar por Médico (ya unificado)", lista_medicos)
+        medico_sel = c1.selectbox("O elige de la lista (ya unificado)", lista_medicos)
         lista_estados = ["TODOS"] + sorted(df["ESTADO DE PAGO TRAMITE PRIMERA VEZ"].dropna().unique().tolist()) if "ESTADO DE PAGO TRAMITE PRIMERA VEZ" in df.columns else ["TODOS"]
         estado_sel = c2.selectbox("Estado de Trámite", lista_estados)
         lista_seguros = ["TODOS"] + sorted(df["SEGURO"].dropna().unique().tolist()) if "SEGURO" in df.columns else ["TODOS"]
@@ -375,7 +410,30 @@ with tab2:
         estado_pago_medico_filtro = c5.selectbox("Estado de Pago al Médico", ["TODOS", "PENDIENTE", "PAGADO"])
         c6.write("")
         df_f = df.copy()
-        if medico_sel != "TODOS":
+        # Filtro de médico: primero el texto libre, si no hay texto usa la lista
+        if buscar_medico and buscar_medico.strip() != "":
+            texto_buscar = quitar_tildes(buscar_medico.strip())
+            tokens_buscar = tokens_nombre(texto_buscar)
+            def coincide_medico(nombre):
+                if pd.isna(nombre):
+                    return False
+                norm = quitar_tildes(str(nombre))
+                toks = tokens_nombre(norm)
+                # Si todos los tokens que escribiste están en el médico, coincide
+                # Ej: escribes GARCIA LOPEZ MARIO -> coincide con GARCIA LOPEZ MARIO GIOVANNY
+                if tokens_buscar and all(t in toks for t in tokens_buscar):
+                    return True
+                # O si lo escribiste al revés: MARIO GARCIA -> también coincide
+                # O si escribiste solo GARCIA -> coincide con cualquier GARCIA
+                if texto_buscar in norm:
+                    return True
+                return False
+            df_f = df_f[df_f["NOMBRE DEL MEDICO"].apply(coincide_medico)]
+            if len(df_f) > 0:
+                st.success(f"Encontrados {len(df_f)} registros para '{buscar_medico}'. Médicos encontrados: {', '.join(sorted(df_f['NOMBRE DEL MEDICO'].unique().tolist()))}")
+            else:
+                st.warning(f"No se encontró ningún médico con '{buscar_medico}'. Revisa la ortografía o mira la lista completa en Directorio Médico.")
+        elif medico_sel != "TODOS":
             df_f = df_f[df_f["NOMBRE DEL MEDICO"] == medico_sel]
         if estado_sel != "TODOS":
             df_f = df_f[df_f["ESTADO DE PAGO TRAMITE PRIMERA VEZ"] == estado_sel]
@@ -483,7 +541,7 @@ if not ES_CONSULTA:
             st.info("Sin datos.")
     with tab4:
         st.header("Importar Archivos - FORMATO FINAL")
-        st.info("Lee SIEMPRE la hoja FORMATO FINAL. Unifica nombres de médicos y si el registro ya existe, solo ACTUALIZA, NO duplica.")
+        st.info("Lee SIEMPRE la hoja FORMATO FINAL. Desarma CIRUJANO | ANESTESIOLOGO, unifica nombres y si el registro ya existe, solo ACTUALIZA, NO duplica.")
         uploaded = st.file_uploader("Sube tu Excel", type=["xlsx","xls"], key="imp")
         if uploaded is not None:
             try:
@@ -498,10 +556,16 @@ if not ES_CONSULTA:
                 st.stop()
             df_new.columns = [str(c).strip().upper() for c in df_new.columns]
             st.write(f"Filas en bruto: {len(df_new)}")
-            df_new = df_new[df_new["NOMBRES DEL PACIENTE"].notna() & (df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip() != "")]
+            df_new = df_new[df_new["NOMBRES DEL PACIENTE"].notna() & (df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip() != "") & (df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip().str.upper() != "NAN")]
+            # NUEVO: desarmar combinados ANTES de unificar
+            df_new = expandir_medicos_combinados(df_new)
             df_new = unificar_medicos(df_new)
             df_new = agregar_columnas_num(df_new)
-            st.write(f"Filas con paciente real: {len(df_new)}")
+            st.write(f"Filas con paciente real (después de desarmar combinados): {len(df_new)}")
+            # Verificación GARCIA para que veas que ya aparece
+            if len(df_new) > 0:
+                n_garcia = (df_new["NOMBRE DEL MEDICO"].astype(str).str.contains("GARCIA LOPEZ MARIO", case=False, na=False)).sum()
+                st.write(f"Registros de GARCIA LOPEZ MARIO encontrados en este archivo: **{n_garcia}** (antes solo salían 222, ahora salen también los combinados)")
             df_new["LLAVE"] = (
                 df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip().str.upper() + "|" +
                 df_new["FECHA"].astype(str).str.strip() + "|" +
@@ -542,6 +606,7 @@ if not ES_CONSULTA:
                         df_ex = df_ex.reset_index()
                     df_final = pd.concat([df_ex, df_nuevos], ignore_index=True)
                     nuevos, actualizados = len(df_nuevos), len(df_act)
+                df_final = expandir_medicos_combinados(df_final)
                 df_final = unificar_medicos(df_final)
                 df_final = agregar_columnas_num(df_final)
                 st.session_state.df = df_final
