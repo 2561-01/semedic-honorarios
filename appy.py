@@ -35,9 +35,8 @@ if not st.session_state.login:
 
 ES_CONSULTA = st.session_state.rol == "consulta"
 
-# ============ CORRECCIÓN $0.00 - NUEVO ============
+# ============ CORRECCIÓN $0.00 ============
 def limpiar_valor(x):
-    """Convierte $1.200,50 / 1,200.50 / ' 1200 ' / 1200 a float. Si no puede, 0.0"""
     if pd.isna(x):
         return 0.0
     if isinstance(x, (int, float)):
@@ -47,7 +46,6 @@ def limpiar_valor(x):
         return 0.0
     s = s.replace("$", "").replace("USD", "").replace(" ", "").strip()
     if "." in s and "," in s:
-        # El último separador es el decimal: 1.200,50 -> 1200.50 | 1,200.50 -> 1200.50
         if s.rfind(",") > s.rfind("."):
             s = s.replace(".", "").replace(",", ".")
         else:
@@ -64,13 +62,11 @@ def limpiar_valor(x):
         return 0.0
 
 def to_num_serie(serie):
-    """Reemplazo seguro de pd.to_numeric para valores de dinero"""
     if serie is None:
         return pd.Series([], dtype=float)
     return serie.apply(limpiar_valor)
 
 def agregar_columnas_num(df):
-    """Crea VALOR DE CODIGO_NUM, VALOR TOTAL A PAGAR_NUM, VALOR OBJETADO_NUM ya limpios"""
     if len(df) == 0:
         return df
     df = df.copy()
@@ -81,6 +77,14 @@ def agregar_columnas_num(df):
     ]:
         if col in df.columns:
             df[col_num] = to_num_serie(df[col])
+    # Si no existe la columna de Estado de Pago al Médico, la creamos en PENDIENTE
+    if "ESTADO DE PAGO AL MEDICO" not in df.columns:
+        df["ESTADO DE PAGO AL MEDICO"] = "PENDIENTE"
+    else:
+        df["ESTADO DE PAGO AL MEDICO"] = df["ESTADO DE PAGO AL MEDICO"].fillna("PENDIENTE").replace("", "PENDIENTE")
+    # Si no existe % aplicado, lo ponemos en 100
+    if "% A PAGAR" not in df.columns:
+        df["% A PAGAR"] = 100.0
     return df
 
 # ============ UNIFICAR MEDICOS ============
@@ -137,7 +141,6 @@ def cargar_datos():
     return pd.DataFrame()
 
 def guardar_datos(df):
-    # Guardamos sin las columnas _NUM para no ensuciar el CSV
     df_guardar = df.copy()
     for c in ["VALOR DE CODIGO_NUM", "VALOR TOTAL A PAGAR_NUM", "VALOR OBJETADO_NUM"]:
         if c in df_guardar.columns:
@@ -154,10 +157,10 @@ def descargar_informe_medico(df_f):
     columnas_detalle = [
         "MES Y AÑO", "N TRAMITE", "NOMBRES DEL PACIENTE", "FECHA",
         "CODIGO PLANILLADO", "DESCRIPCION", "VALOR DE CODIGO",
-        "VALOR OBJETADO", "VALOR TOTAL A PAGAR",
+        "% A PAGAR", "VALOR OBJETADO", "VALOR TOTAL A PAGAR",
         "SEGURO", "NOMBRE DEL MEDICO", "ESPECIALIDAD",
         "ESTADO DE PAGO TRAMITE PRIMERA VEZ",
-        "ESTADO DE PAGO DE OBJECION"
+        "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO AL MEDICO"
     ]
     columnas_detalle = [c for c in columnas_detalle if c in df_f.columns]
     df_detalle = df_f[columnas_detalle].copy()
@@ -165,7 +168,7 @@ def descargar_informe_medico(df_f):
     if "CODIGO PLANILLADO" in df_f.columns:
         df_temp = agregar_columnas_num(df_f.copy())
         df_resumen = df_temp.groupby(
-            ["CODIGO PLANILLADO", "DESCRIPCION", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION"],
+            ["CODIGO PLANILLADO", "DESCRIPCION", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO AL MEDICO"],
             dropna=False
         ).agg(
             Cantidad=("CODIGO PLANILLADO", "count"),
@@ -175,7 +178,7 @@ def descargar_informe_medico(df_f):
         ).reset_index().sort_values("VALOR_TOTAL_A_PAGAR", ascending=False)
         total_row = pd.DataFrame([{
             "CODIGO PLANILLADO": "TOTAL GENERAL", "DESCRIPCION": "",
-            "ESTADO DE PAGO TRAMITE PRIMERA VEZ": "", "ESTADO DE PAGO DE OBJECION": "",
+            "ESTADO DE PAGO TRAMITE PRIMERA VEZ": "", "ESTADO DE PAGO DE OBJECION": "", "ESTADO DE PAGO AL MEDICO": "",
             "Cantidad": df_resumen["Cantidad"].sum(),
             "Valor_Codigo_Total": df_resumen["Valor_Codigo_Total"].sum(),
             "Valor_Objetado_Total": df_resumen["Valor_Objetado_Total"].sum(),
@@ -189,7 +192,7 @@ def descargar_informe_medico(df_f):
         df_t["N TRAMITE"] = df_t["N TRAMITE"].astype(str)
         df_tramite_resumen = df_t.groupby(
             ["N TRAMITE", "MES Y AÑO", "SEGURO", "NOMBRE DEL MEDICO",
-             "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION"],
+             "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO AL MEDICO"],
             dropna=False
         ).agg(
             Cantidad_Registros=("NOMBRES DEL PACIENTE", "count"),
@@ -203,8 +206,8 @@ def descargar_informe_medico(df_f):
         df_tramite = pd.merge(df_tramite_resumen, lista_pacientes, on="N TRAMITE", how="left")
         columnas_pacientes = [
             "N TRAMITE", "MES Y AÑO", "NOMBRES DEL PACIENTE", "FECHA",
-            "CODIGO PLANILLADO", "DESCRIPCION", "VALOR TOTAL A PAGAR",
-            "NOMBRE DEL MEDICO", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION"
+            "CODIGO PLANILLADO", "DESCRIPCION", "VALOR DE CODIGO", "% A PAGAR", "VALOR TOTAL A PAGAR",
+            "NOMBRE DEL MEDICO", "ESTADO DE PAGO TRAMITE PRIMERA VEZ", "ESTADO DE PAGO DE OBJECION", "ESTADO DE PAGO AL MEDICO"
         ]
         columnas_pacientes = [c for c in columnas_pacientes if c in df_f.columns]
         df_pacientes_tramite = df_f[columnas_pacientes].copy()
@@ -241,6 +244,11 @@ if not ES_CONSULTA:
     st.sidebar.write(f"Total registros: **{len(df)}**")
     if len(df) > 0 and "VALOR DE CODIGO_NUM" in df.columns:
         st.sidebar.metric("Valor total", f"${df['VALOR DE CODIGO_NUM'].sum():,.2f}")
+        if "ESTADO DE PAGO AL MEDICO" in df.columns:
+            pendiente = df[df["ESTADO DE PAGO AL MEDICO"] == "PENDIENTE"]["VALOR TOTAL A PAGAR_NUM"].sum() if "VALOR TOTAL A PAGAR_NUM" in df.columns else 0
+            pagado = df[df["ESTADO DE PAGO AL MEDICO"] == "PAGADO"]["VALOR TOTAL A PAGAR_NUM"].sum() if "VALOR TOTAL A PAGAR_NUM" in df.columns else 0
+            st.sidebar.metric("Pendiente por pagar", f"${pendiente:,.2f}")
+            st.sidebar.metric("Pagado", f"${pagado:,.2f}")
 else:
     st.sidebar.info("Modo Consulta: Solo buscar y descargar.")
 if st.sidebar.button("Cerrar sesión"):
@@ -287,6 +295,12 @@ with tab2:
         lista_seguros = ["TODOS"] + sorted(df["SEGURO"].dropna().unique().tolist()) if "SEGURO" in df.columns else ["TODOS"]
         seguro_sel = c3.selectbox("Seguro", lista_seguros)
         buscar = c4.text_input("Buscar Paciente / Trámite")
+
+        # ===== NUEVO FILTRO ESTADO DE PAGO AL MEDICO =====
+        c5, c6 = st.columns(2)
+        estado_pago_medico_filtro = c5.selectbox("Estado de Pago al Médico", ["TODOS", "PENDIENTE", "PAGADO"])
+        c6.write("")
+
         df_f = df.copy()
         if medico_sel != "TODOS":
             df_f = df_f[df_f["NOMBRE DEL MEDICO"] == medico_sel]
@@ -294,11 +308,63 @@ with tab2:
             df_f = df_f[df_f["ESTADO DE PAGO TRAMITE PRIMERA VEZ"] == estado_sel]
         if seguro_sel != "TODOS":
             df_f = df_f[df_f["SEGURO"] == seguro_sel]
+        if estado_pago_medico_filtro != "TODOS":
+            df_f = df_f[df_f["ESTADO DE PAGO AL MEDICO"] == estado_pago_medico_filtro]
         if buscar:
             df_f = df_f[
                 df_f["NOMBRES DEL PACIENTE"].astype(str).str.contains(buscar, case=False, na=False) |
                 df_f["N TRAMITE"].astype(str).str.contains(buscar, case=False, na=False)
             ]
+
+        # ===== NUEVO: % A PAGAR + ESTADO DE PAGO AL MEDICO - SOLO ADMIN =====
+        if not ES_CONSULTA:
+            st.divider()
+            st.subheader("💰 Modificar % a Pagar y Estado de Pago al Médico")
+            st.info(f"Esto se aplica a los **{len(df_f)} registros filtrados** que ves abajo. Ej: Si pones 20%, Valor Total a Pagar = Valor de Código x 20%.")
+            col_pct, col_estado, col_btn = st.columns([2, 2, 2])
+            with col_pct:
+                pct_nuevo = st.number_input("% a Pagar sobre Valor Código", min_value=0.0, max_value=100.0, value=20.0, step=5.0, help="Ej: 20 = paga el 20% del Valor Código. 100 = paga todo.")
+                st.caption("Botones rápidos:")
+                bc1, bc2, bc3, bc4 = st.columns(4)
+                if bc1.button("20%"):
+                    st.session_state.pct_temp = 20.0
+                if bc2.button("50%"):
+                    st.session_state.pct_temp = 50.0
+                if bc3.button("80%"):
+                    st.session_state.pct_temp = 80.0
+                if bc4.button("100%"):
+                    st.session_state.pct_temp = 100.0
+                if "pct_temp" in st.session_state:
+                    pct_nuevo = st.session_state.pct_temp
+            with col_estado:
+                estado_pago_nuevo = st.selectbox("Estado de Pago al Médico a aplicar", ["PENDIENTE", "PAGADO"])
+            with col_btn:
+                st.write("Vista previa:")
+                if len(df_f) > 0:
+                    df_prev = agregar_columnas_num(df_f.copy())
+                    ejemplo_codigo = df_prev["VALOR DE CODIGO_NUM"].iloc[0] if len(df_prev) > 0 else 0
+                    st.write(f"Ej: Código ${ejemplo_codigo:,.2f} x {pct_nuevo}% = **${ejemplo_codigo * pct_nuevo / 100:,.2f}**")
+                st.write("")
+                if st.button("✅ APLICAR % Y ESTADO A FILTRADOS", type="primary"):
+                    if len(df_f) == 0:
+                        st.warning("No hay registros filtrados para aplicar.")
+                    else:
+                        idx = df_f.index.tolist()
+                        # Actualizar en df principal
+                        df.loc[idx, "% A PAGAR"] = pct_nuevo
+                        # Recalcular Valor Total a Pagar = Valor Código x %
+                        for i in idx:
+                            vc = limpiar_valor(df.at[i, "VALOR DE CODIGO"]) if "VALOR DE CODIGO" in df.columns else 0
+                            nuevo_total = round(vc * pct_nuevo / 100, 2)
+                            df.at[i, "VALOR TOTAL A PAGAR"] = nuevo_total
+                        df.loc[idx, "ESTADO DE PAGO AL MEDICO"] = estado_pago_nuevo
+                        df = agregar_columnas_num(df)
+                        st.session_state.df = df
+                        guardar_datos(df)
+                        st.success(f"Listo ✅ Aplicado {pct_nuevo}% y Estado {estado_pago_nuevo} a {len(idx)} registros. Ya quedó guardado.")
+                        st.rerun()
+            st.divider()
+
         if len(df_f) > 0:
             df_f = agregar_columnas_num(df_f)
             valor_codigo = df_f["VALOR DE CODIGO_NUM"].sum() if "VALOR DE CODIGO_NUM" in df_f.columns else 0
@@ -309,13 +375,20 @@ with tab2:
             m2.metric("Valor de Código", f"${valor_codigo:,.2f}")
             m3.metric("Valor Total a Pagar Médico", f"${valor_pagar:,.2f}")
             m4.metric("Valor Objetado", f"${valor_objetado:,.2f}")
+            if "ESTADO DE PAGO AL MEDICO" in df_f.columns:
+                st.subheader("Resumen por Estado de Pago al Médico")
+                resumen_pago_med = df_f.groupby("ESTADO DE PAGO AL MEDICO").agg(
+                    Cantidad=("VALOR DE CODIGO_NUM", "size"),
+                    Valor_Codigo=("VALOR DE CODIGO_NUM", "sum"),
+                    Valor_a_Pagar=("VALOR TOTAL A PAGAR_NUM", "sum")
+                ).reset_index()
+                st.dataframe(resumen_pago_med, use_container_width=True)
             if "ESTADO DE PAGO TRAMITE PRIMERA VEZ" in df_f.columns:
                 st.subheader("Resumen por Estado de Trámite")
                 resumen = df_f.groupby("ESTADO DE PAGO TRAMITE PRIMERA VEZ").size().reset_index(name="Cantidad")
                 if "VALOR TOTAL A PAGAR_NUM" in df_f.columns:
                     resumen["Valor Total"] = df_f.groupby("ESTADO DE PAGO TRAMITE PRIMERA VEZ")["VALOR TOTAL A PAGAR_NUM"].sum().values
                 st.dataframe(resumen, use_container_width=True)
-            # Mostrar sin las columnas _NUM para que la tabla se vea limpia
             cols_mostrar = [c for c in df_f.columns if not c.endswith("_NUM")]
             st.dataframe(df_f[cols_mostrar], use_container_width=True)
             nombre_archivo = f"honorarios_{medico_sel.replace(' ','_') if medico_sel!='TODOS' else 'todos'}.xlsx"
@@ -361,6 +434,7 @@ if not ES_CONSULTA:
             st.write(f"Filas en bruto: {len(df_new)}")
             df_new = df_new[df_new["NOMBRES DEL PACIENTE"].notna() & (df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip() != "")]
             df_new = unificar_medicos(df_new)
+            df_new = agregar_columnas_num(df_new)
             st.write(f"Filas con paciente real: {len(df_new)}")
             df_new["LLAVE"] = (
                 df_new["NOMBRES DEL PACIENTE"].astype(str).str.strip().str.upper() + "|" +
@@ -448,6 +522,12 @@ if not ES_CONSULTA:
                 resumen_med = df.groupby("NOMBRE DEL MEDICO").size().reset_index(name="Registros")
             st.dataframe(resumen_med, use_container_width=True)
             st.download_button("⬇️ Descargar Resumen por Médico", descargar_excel(resumen_med, "resumen.xlsx"), "resumen_por_medico.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            st.subheader("Resumen por Estado de Pago al Médico")
+            resumen_estado_pago = df_g.groupby("ESTADO DE PAGO AL MEDICO").agg(
+                Registros=("NOMBRES DEL PACIENTE","count"),
+                Valor_a_Pagar=("VALOR TOTAL A PAGAR_NUM", "sum")
+            ).reset_index()
+            st.dataframe(resumen_estado_pago, use_container_width=True)
         st.divider()
         if st.button("🗑️ Borrar TODOS los honorarios y empezar de cero"):
             st.session_state.df = pd.DataFrame()
