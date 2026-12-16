@@ -5,6 +5,7 @@ from io import BytesIO
 import unicodedata
 import difflib
 import re
+from collections import defaultdict
 
 st.set_page_config(page_title="SEMEDIC - Honorarios", layout="wide")
 ARCHIVO = "honorarios.csv"
@@ -77,54 +78,128 @@ def agregar_columnas_num(df):
     ]:
         if col in df.columns:
             df[col_num] = to_num_serie(df[col])
-    # Si no existe la columna de Estado de Pago al Médico, la creamos en PENDIENTE
     if "ESTADO DE PAGO AL MEDICO" not in df.columns:
         df["ESTADO DE PAGO AL MEDICO"] = "PENDIENTE"
     else:
         df["ESTADO DE PAGO AL MEDICO"] = df["ESTADO DE PAGO AL MEDICO"].fillna("PENDIENTE").replace("", "PENDIENTE")
-    # Si no existe % aplicado, lo ponemos en 100
     if "% A PAGAR" not in df.columns:
         df["% A PAGAR"] = 100.0
     return df
 
-# ============ UNIFICAR MEDICOS ============
+# ============ UNIFICAR MEDICOS - V2 ANTI-DUPLICADOS POR ORDEN ============
+PALABRAS_BASURA = {"DR", "DRA", "DR.", "DRA.", "MD", "MEDICO", "MEDICA", "SR", "SRA", "SR.", "SRA.", "LIC", "LIC.", "ING", "ING."}
+
 def quitar_tildes(texto):
     if pd.isna(texto):
         return ""
     texto = str(texto).strip().upper()
     texto = "".join(c for c in unicodedata.normalize("NFD", texto) if unicodedata.category(c) != "Mn")
+    texto = re.sub(r'[^A-Z ]', ' ', texto)
     texto = " ".join(texto.split())
     return texto
 
+def tokens_nombre(nombre_norm):
+    toks = [t for t in nombre_norm.split() if t not in PALABRAS_BASURA and len(t) > 1]
+    # Quita duplicados manteniendo orden
+    vistos = []
+    for t in toks:
+        if t not in vistos:
+            vistos.append(t)
+    return vistos
+
+def son_mismo_medico(toks_a, toks_b):
+    """True si son el mismo médico aunque esté al revés o le falte un apellido"""
+    if not toks_a or not toks_b:
+        return False
+    set_a = set(toks_a)
+    set_b = set(toks_b)
+    inter = set_a & set_b
+    if len(inter) == 0:
+        return False
+    # Caso 1: Uno está contenido en el otro - Ej: MARIO GARCIA dentro de GARCIA LOPEZ MARIO
+    if set_a.issubset(set_b) or set_b.issubset(set_a):
+        # Para evitar falsos positivos con nombres muy cortos como JUAN PEREZ vs JUAN GARCIA
+        # Exigimos al menos 2 tokens en común si el corto tiene 2 tokens
+        if len(inter) >= 2:
+            return True
+        # Si el corto tiene 1 solo token, no unificar
+        return False
+    # Caso 2: Comparten casi todo - Ej: GARCIA LOPEZ MARIO vs GARCIA LOPEZ MARIO GIOVANNY
+    # 80% del más corto está en el otro
+    menor = min(len(set_a), len(set_b))
+    if len(inter) / menor >= 0.80 and len(inter) >= 2:
+        return True
+    # Caso 3: Similitud de texto alta - Ej: GARCIA LOPEZ MARIO vs GARCIA LOPEZ MARIOO (error de tipeo)
+    s_a = " ".join(sorted(set_a))
+    s_b = " ".join(sorted(set_b))
+    sim = difflib.SequenceMatcher(None, s_a, s_b).ratio()
+    if sim >= 0.88 and len(inter) >= 2:
+        return True
+    return False
+
 def unificar_medicos(df):
+    """Unifica nombres aunque vengan al revés, con o sin segundo apellido, con o sin segundo nombre.
+       Ej: GARCIA LOPEZ MARIO, MARIO GARCIA, MARIO GARCIA LOPEZ -> un solo GARCIA LOPEZ MARIO"""
     if len(df) == 0 or "NOMBRE DEL MEDICO" not in df.columns:
         return df
     df = df.copy()
+    # 1. Normalizar
     df["MEDICO_NORM"] = df["NOMBRE DEL MEDICO"].astype(str).apply(quitar_tildes)
     df.loc[df["MEDICO_NORM"].isin(["", "NAN", "NONE"]), "MEDICO_NORM"] = ""
-    nombres_unicos = sorted([n for n in df["MEDICO_NORM"].unique() if n != ""], key=len, reverse=True)
+    # 2. Tokens por nombre único
+    nombres_unicos = sorted([n for n in df["MEDICO_NORM"].unique() if n != ""])
+    if len(nombres_unicos) == 0:
+        df = df.drop(columns=["MEDICO_NORM"])
+        return df
+    tokens_por_nombre = {n: tokens_nombre(n) for n in nombres_unicos}
+    # 3. Union-Find: agrupa los que son el mismo médico
+    padre = {n: n for n in nombres_unicos}
+    def find(x):
+        while padre[x] != x:
+            padre[x] = padre[padre[x]]
+            x = padre[x]
+        return x
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            padre[rb] = ra
+    for i in range(len(nombres_unicos)):
+        for j in range(i+1, len(nombres_unicos)):
+            a = nombres_unicos[i]
+            b = nombres_unicos[j]
+            if son_mismo_medico(tokens_por_nombre[a], tokens_por_nombre[b]):
+                union(a, b)
+    # 4. Por cada grupo, el canónico es el nombre MÁS COMPLETO (más tokens, luego más largo)
+    #    Ese es el que está bien codificado como en el Registro Médico
+    grupos = defaultdict(list)
+    for n in nombres_unicos:
+        grupos[find(n)].append(n)
     mapa = {}
-    canonicos = []
-    for nombre in nombres_unicos:
-        encontrado = None
-        for can in canonicos:
-            sim = difflib.SequenceMatcher(None, nombre, can).ratio()
-            if nombre in can or can in nombre or sim >= 0.90:
-                encontrado = can
-                break
-        if encontrado is None:
-            canonicos.append(nombre)
-            mapa[nombre] = nombre
-        else:
-            mapa[nombre] = encontrado
+    for _, miembros in grupos.items():
+        # Orden: más tokens primero, luego más caracteres, luego alfabético para que sea estable
+        canonico_norm = sorted(miembros, key=lambda x: (len(tokens_por_nombre[x]), len(x)), reverse=True)[0]
+        for m in miembros:
+            mapa[m] = canonico_norm
+    # 5. Nombre bonito a mostrar: el original más largo del grupo canónico
     original_por_canonico = {}
     for _, row in df.iterrows():
         norm = row["MEDICO_NORM"]
+        if norm == "":
+            continue
         can = mapa.get(norm, norm)
         orig = str(row["NOMBRE DEL MEDICO"]).strip()
-        if can not in original_por_canonico or len(orig) > len(original_por_canonico[can]):
+        # Guardamos el original que tenga más tokens / más largo, que es el del Registro
+        if can not in original_por_canonico or (len(tokens_nombre(quitar_tildes(orig))), len(orig)) > (len(tokens_nombre(quitar_tildes(original_por_canonico[can]))), len(original_por_canonico[can])):
             original_por_canonico[can] = orig
-    df["NOMBRE DEL MEDICO"] = df["MEDICO_NORM"].map(mapa).map(original_por_canonico)
+    # 6. Aplicar
+    def a_canonico(norm):
+        if norm == "":
+            return ""
+        can = mapa.get(norm, norm)
+        return original_por_canonico.get(can, can.title())
+    df["NOMBRE DEL MEDICO"] = df["MEDICO_NORM"].apply(a_canonico)
+    # Limpia: si quedó vacío, lo deja vacío
+    df.loc[df["MEDICO_NORM"] == "", "NOMBRE DEL MEDICO"] = ""
     df = df.drop(columns=["MEDICO_NORM"])
     return df
 
@@ -270,12 +345,13 @@ else:
 if not ES_CONSULTA:
     with tab1:
         st.header("Directorio Médico")
-        st.info("Nombres ya unificados: sin tildes, sin duplicados por escritura diferente.")
+        st.info("Nombres ya unificados: sin tildes, sin duplicados por escritura diferente, aunque venga al revés.")
         if len(df) > 0 and "NOMBRE DEL MEDICO" in df.columns:
             d = df[["NOMBRE DEL MEDICO","ESPECIALIDAD"]].drop_duplicates().sort_values("NOMBRE DEL MEDICO")
             d_group = d.groupby("NOMBRE DEL MEDICO")["ESPECIALIDAD"].apply(lambda x: " / ".join(sorted([str(v) for v in x.dropna().unique() if str(v).strip() not in ["", "nan"]]))).reset_index()
             st.dataframe(d_group, use_container_width=True)
             st.write(f"Médicos unificados: {len(d_group)}")
+            st.caption("Si antes tenías GARCIA LOPEZ MARIO y MARIO GARCIA como 2, ahora debe aparecer solo 1.")
             st.download_button("⬇️ Descargar Directorio en Excel", descargar_excel(d_group, "directorio.xlsx"), "directorio_medico.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         else:
             st.info("Sin datos.")
@@ -295,12 +371,9 @@ with tab2:
         lista_seguros = ["TODOS"] + sorted(df["SEGURO"].dropna().unique().tolist()) if "SEGURO" in df.columns else ["TODOS"]
         seguro_sel = c3.selectbox("Seguro", lista_seguros)
         buscar = c4.text_input("Buscar Paciente / Trámite")
-
-        # ===== NUEVO FILTRO ESTADO DE PAGO AL MEDICO =====
         c5, c6 = st.columns(2)
         estado_pago_medico_filtro = c5.selectbox("Estado de Pago al Médico", ["TODOS", "PENDIENTE", "PAGADO"])
         c6.write("")
-
         df_f = df.copy()
         if medico_sel != "TODOS":
             df_f = df_f[df_f["NOMBRE DEL MEDICO"] == medico_sel]
@@ -315,16 +388,13 @@ with tab2:
                 df_f["NOMBRES DEL PACIENTE"].astype(str).str.contains(buscar, case=False, na=False) |
                 df_f["N TRAMITE"].astype(str).str.contains(buscar, case=False, na=False)
             ]
-
-        # ===== NUEVO: % A PAGAR + ESTADO DE PAGO AL MEDICO - SOLO ADMIN =====
         if not ES_CONSULTA:
             st.divider()
             st.subheader("💰 Modificar % a Pagar y Estado de Pago al Médico")
-            st.info(f"Esto se aplica a los **{len(df_f)} registros filtrados** que ves abajo. Ej: Si pones 20%, Valor Total a Pagar = Valor de Código x 20%.")
+            st.info(f"Esto se aplica a los **{len(df_f)} registros filtrados**. Ej: Si pones 20%, Valor Total a Pagar = Valor de Código x 20%.")
             col_pct, col_estado, col_btn = st.columns([2, 2, 2])
             with col_pct:
-                pct_nuevo = st.number_input("% a Pagar sobre Valor Código", min_value=0.0, max_value=100.0, value=20.0, step=5.0, help="Ej: 20 = paga el 20% del Valor Código. 100 = paga todo.")
-                st.caption("Botones rápidos:")
+                pct_nuevo = st.number_input("% a Pagar sobre Valor Código", min_value=0.0, max_value=100.0, value=20.0, step=5.0)
                 bc1, bc2, bc3, bc4 = st.columns(4)
                 if bc1.button("20%"):
                     st.session_state.pct_temp = 20.0
@@ -344,15 +414,12 @@ with tab2:
                     df_prev = agregar_columnas_num(df_f.copy())
                     ejemplo_codigo = df_prev["VALOR DE CODIGO_NUM"].iloc[0] if len(df_prev) > 0 else 0
                     st.write(f"Ej: Código ${ejemplo_codigo:,.2f} x {pct_nuevo}% = **${ejemplo_codigo * pct_nuevo / 100:,.2f}**")
-                st.write("")
                 if st.button("✅ APLICAR % Y ESTADO A FILTRADOS", type="primary"):
                     if len(df_f) == 0:
                         st.warning("No hay registros filtrados para aplicar.")
                     else:
                         idx = df_f.index.tolist()
-                        # Actualizar en df principal
                         df.loc[idx, "% A PAGAR"] = pct_nuevo
-                        # Recalcular Valor Total a Pagar = Valor Código x %
                         for i in idx:
                             vc = limpiar_valor(df.at[i, "VALOR DE CODIGO"]) if "VALOR DE CODIGO" in df.columns else 0
                             nuevo_total = round(vc * pct_nuevo / 100, 2)
@@ -361,10 +428,9 @@ with tab2:
                         df = agregar_columnas_num(df)
                         st.session_state.df = df
                         guardar_datos(df)
-                        st.success(f"Listo ✅ Aplicado {pct_nuevo}% y Estado {estado_pago_nuevo} a {len(idx)} registros. Ya quedó guardado.")
+                        st.success(f"Listo ✅ Aplicado {pct_nuevo}% y Estado {estado_pago_nuevo} a {len(idx)} registros.")
                         st.rerun()
             st.divider()
-
         if len(df_f) > 0:
             df_f = agregar_columnas_num(df_f)
             valor_codigo = df_f["VALOR DE CODIGO_NUM"].sum() if "VALOR DE CODIGO_NUM" in df_f.columns else 0
